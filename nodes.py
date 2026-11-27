@@ -67,7 +67,7 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                 io.Image.Input("image", tooltip="Source image; the first one of the batch is used."),
                 *cls._model_combo(),
                 io.Float.Input(
-                    "strength", default=0.010, min=0.002, max=0.030, step=0.001,
+                    "strength", default=0.018, min=0.002, max=0.030, step=0.001,
                     tooltip="Max disparity as a fraction of image width. "
                             "0.007 weak / 0.010 mid / 0.018 strong.",
                 ),

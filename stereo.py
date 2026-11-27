@@ -25,6 +25,28 @@ def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
     return d.clamp_(0.0, 1.0)
 
 
+def _local_subject_stretch(d: torch.Tensor, low_thresh: float = 0.5,
+                         out_lo: float = 0.5, out_hi: float = 1.0) -> torch.Tensor:
+    """主体局部拉伸：近区域（normalized d > low_thresh）的深度梯度铺满
+    [out_lo, out_hi]，保持内部相对差距；背景保持原值。
+
+    全场景 percentile 把主体内部差距压成一小块（例如 frontal 人像主体差距
+    仅 ~0.4 个单位）— 这会让内部平移 < 1-2px，人脸看起来仍是平板。这里只
+    把主体自己的 5%-95% 范围铺到较高区间，间接把内部分差从强度上拉大。
+    必须在 bilateral 平滑之前调用，让边缘过渡顺滑自然。
+    """
+    mask = d > low_thresh
+    if mask.sum().item() < 100:
+        return d
+    lo, hi = torch.quantile(d[mask], torch.tensor([0.05, 0.95], device=d.device))
+    if hi - lo < 1e-4:
+        return d
+    out = d.clone()
+    t = ((d[mask] - lo) / (hi - lo)).clamp(0.0, 1.0)
+    out[mask] = out_lo + (out_hi - out_lo) * t
+    return out
+
+
 def auto_max_depth_m(depth: torch.Tensor) -> float:
     """Far reference (sky/void clamp) derived from the depth's own far tail."""
     finite = depth[torch.isfinite(depth)]
@@ -35,13 +57,18 @@ def auto_max_depth_m(depth: torch.Tensor) -> float:
 
 
 def auto_convergence(depth: torch.Tensor, max_depth_m: float) -> float:
-    """Screen-plane depth (0=far, 1=near) derived from the scene: the 20th
-    percentile of the normalized depth, so the screen sits in the background
-    region and the (nearer) foreground pops out of it."""
+    """Screen-plane depth (0=far, 1=near) derived from the subject: the median
+    normalized depth of the foreground region (d > 0.5). The screen plane then
+    cuts through the subject, so its silhouette and internal gradient sit around
+    the plane and the background recedes behind it. Falls back to the overall
+    20th percentile when no foreground is detected."""
     z = torch.where(torch.isfinite(depth), depth, torch.full_like(depth, max_depth_m))
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
     d = _percentile_depth(z)
-    return float(torch.quantile(d.flatten(), 0.20))
+    subj = d > 0.5
+    if subj.sum().item() < 100:
+        return float(torch.quantile(d.flatten(), 0.20))
+    return float(torch.quantile(d[subj], 0.50))
 
 
 
@@ -209,8 +236,9 @@ def synthesize_stereo(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Warp one view into rectified left/right images from metric depth.
 
-    Normalized-disparity model (matches the reference app's tuning):
+    Normalized-disparity model:
       - depth -> robust percentile [0,1] (1=near, 0=far)
+      - subject-local stretch (interior gradient spreads over [0.5, 1.0])
       - asymmetric RGB-guided bilateral refine (background-only smoothing)
       - per-pixel shift = eye * 0.5 * strength * (d - convergence), solved
         occlusion-aware (nearest-depth crossing wins)
@@ -238,6 +266,7 @@ def synthesize_stereo(
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
 
     d = _percentile_depth(z)
+    d = _local_subject_stretch(d)
     d = _asym_bilateral(d, image)
     edgeW = _edge_fade(image.shape[-1], device)
 

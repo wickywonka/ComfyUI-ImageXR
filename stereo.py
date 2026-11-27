@@ -1,0 +1,244 @@
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+MIN_DEPTH_M = 0.02
+
+
+def _smoothstep(x: torch.Tensor, e0: float, e1: float) -> torch.Tensor:
+    t = ((x - e0) / max(e1 - e0, 1e-8)).clamp(0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
+    """Normalize (clamped) metric depth to [0,1], 1=near 0=far, robust to sky.
+
+    2%-98% percentile stretch: flat scenes collapse to ~0.5 (no parallax),
+    outliers/sky don't compress the subject.
+    """
+    flat = z.flatten()
+    lo, hi = torch.quantile(flat, torch.tensor([0.02, 0.98], device=flat.device))
+    if hi - lo < 1e-4:
+        return torch.full_like(z, 0.5)
+    d = (hi - z) / (hi - lo)
+    return d.clamp_(0.0, 1.0)
+
+
+def auto_max_depth_m(depth: torch.Tensor) -> float:
+    """Far reference (sky/void clamp) derived from the depth's own far tail."""
+    finite = depth[torch.isfinite(depth)]
+    if finite.numel() < 100:
+        return 60.0
+    far = float(torch.quantile(finite, 0.99))
+    return min(max(far, 1.0), 500.0)
+
+
+def auto_convergence(depth: torch.Tensor, max_depth_m: float) -> float:
+    """Screen-plane depth (0=far, 1=near) derived from the scene: the 20th
+    percentile of the normalized depth, so the screen sits in the background
+    region and the (nearer) foreground pops out of it."""
+    z = torch.where(torch.isfinite(depth), depth, torch.full_like(depth, max_depth_m))
+    z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
+    d = _percentile_depth(z)
+    return float(torch.quantile(d.flatten(), 0.20))
+
+
+
+def _chunk_rows(h: int, w: int, budget_pixels: int = 1 << 20, minimum: int = 16) -> int:
+    """Rows per processing block, targeting ~`budget_pixels` output columns per
+    block. Small images collapse to a single block (the original fully-vectorised
+    path); large images stay bounded in memory."""
+    return max(minimum, min(h, budget_pixels // max(w, 1)))
+
+
+def _asym_bilateral(d: torch.Tensor, guide: torch.Tensor, sigma_r: float = 0.08,
+                    chunk_rows: int | None = None) -> torch.Tensor:
+    """Edge-preserving depth refine that only borrows from FARTHER neighbours.
+
+    Ported from the reference app's kBilateralFragment (asymmetric gate,
+    Zhang & Tam 2005): a background pixel never inherits a foreground depth, so
+    the near/far transition is pushed onto the background side where it also
+    hides disocclusion. 5x5 diamond, RGB-guided, at depth resolution.
+
+    Rows are independent; processing in chunks keeps peak memory bounded on
+    large images without changing any per-row arithmetic.
+    """
+    h, w = d.shape
+    device = d.device
+    if chunk_rows is None:
+        chunk_rows = _chunk_rows(h, w)
+    sigma_s = 1.5
+    inv_2ss = 1.0 / (2.0 * sigma_s * sigma_s)
+    inv_2sr = 1.0 / (2.0 * sigma_r * sigma_r)
+    asym_cut = 0.05
+
+    ky, kx = torch.meshgrid(
+        torch.arange(-2, 3, device=device), torch.arange(-2, 3, device=device),
+        indexing="ij",
+    )
+    keep = (kx.abs() + ky.abs()) <= 2
+    dy, dx = ky[keep].float(), kx[keep].float()
+    off2 = (dx * dx + dy * dy)                       # (K,)
+
+    # Gather neighbour depth and guide colour in the 2-px-padded space.
+    pw = w + 4
+    pad_d = F.pad(d.view(1, 1, h, w), (2, 2, 2, 2), mode="replicate")[0, 0].view(-1)
+    pad_g = F.pad(guide.reshape(1, 3, h, w), (2, 2, 2, 2), mode="replicate")  # (1,3,h+4,w+4)
+    pix = (torch.arange(w, device=device) + 2).view(1, w, 1) + dx.view(1, 1, -1)  # (1,w,K)
+
+    out = torch.empty_like(d)
+    for r0 in range(0, h, chunk_rows):
+        r1 = min(r0 + chunk_rows, h)
+        hb = r1 - r0
+        py = (torch.arange(r0, r1, device=device) + 2).view(hb, 1, 1) + dy.view(1, 1, -1)  # (hb,1,K)
+        idx = (py * pw + pix).long()                       # (hb,w,K)
+        d_nb = pad_d[idx]                                  # (hb,w,K)
+        g_nb = torch.stack([pad_g[0, c].view(-1)[idx] for c in range(3)], dim=-1)  # (hb,w,K,3)
+
+        dd = d_nb.unsqueeze(-1) - d[r0:r1].view(hb, w, 1, 1)       # (hb,w,K,1); >0 = nearer neighbour
+        # Asymmetric gate: drop NEARER neighbours (only borrow from farther ones).
+        asym = 1.0 - _smoothstep(dd, 0.0, asym_cut)
+        col_diff = guide[:, r0:r1].permute(1, 2, 0).reshape(hb, w, 1, 3) - g_nb  # (hb,w,K,3)
+        wgt = asym * torch.exp(-off2.view(1, 1, -1, 1) * inv_2ss
+                               - (col_diff * col_diff).sum(-1, keepdim=True) * inv_2sr)
+        dsum = (wgt * d_nb.unsqueeze(-1)).sum(2)           # (hb,w,1)
+        wsum = wgt.sum(2)
+        out_b = torch.where(wsum > 1e-5, dsum / wsum.clamp(min=1e-8),
+                            d[r0:r1].view(hb, w, 1)).view(hb, w)
+
+        # Edge sharpen: where the local depth span is large, snap toward the local
+        # near/far extremes (sigmoid) so silhouettes read crisp.
+        dlo = d_nb.min(2).values
+        dhi = d_nb.max(2).values
+        span = (dhi - dlo).clamp(min=1e-5)
+        edge_amt = _smoothstep(span, 0.08, 0.20)
+        u = ((out_b - dlo) / span).clamp(0.0, 1.0)
+        snapped = dlo + span / (1.0 + torch.exp(-14.427 * (u - 0.5)))
+        out_b = torch.where(edge_amt > 1e-4, out_b + edge_amt * (snapped - out_b), out_b)
+        out[r0:r1] = out_b
+    return out
+
+
+def _edge_fade(w: int, device) -> torch.Tensor:
+    """Parallax -> 0 over the outer 1.2% of the width (border monotonicity)."""
+    x = torch.arange(w, device=device, dtype=torch.float32) / max(w - 1, 1)
+    return _smoothstep(torch.minimum(x, 1.0 - x), 0.0, 0.012)
+
+
+def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
+              reach: int, w: int, u: torch.Tensor) -> torch.Tensor:
+    """Occlusion-aware crossing scan for one block of rows; returns the float
+    source-x column index per (block-row, column)."""
+    t_view = t.view(1, 1, -1)
+    e = t_view + off_src
+    e0, e1 = e[..., :-1], e[..., 1:]
+    den = (e1 - e0)
+    cross = (e0 * e1 <= 0.0) & (den.abs() > 1e-5)            # (hb, W, T-1)
+    f = (-e0 / den).clamp(0.0, 1.0)
+    t_idx = torch.arange(2 * reach, device=off_src.device, dtype=torch.float32)
+    root_t = (t_idx.view(1, 1, -1) + f) - reach               # (hb, W, T-1)
+    d_root = d_src[..., :-1] + f * (d_src[..., 1:] - d_src[..., :-1])
+    score = torch.where(cross, d_root, torch.full_like(d_root, -1e9))
+    best = score.argmax(-1)                                   # (hb, W)
+    best_t = torch.gather(root_t, 2, best.unsqueeze(-1)).squeeze(-1)
+    has = score.max(-1).values > -1e8
+    best_t = torch.where(has, best_t, torch.zeros_like(best_t))
+    return (u.view(1, -1).float() + best_t).clamp(0, w - 1)
+
+
+def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
+               conv: float, edgeW: torch.Tensor, chunk_rows: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Occlusion-aware inverse gather for both eyes, sharing the row-wise gathers.
+
+    For each output column u, solve  e(t) = t + K*(d(u+t) - conv) = 0  over the
+    disparity span and keep the crossing with the NEAREST (largest) depth — that
+    is what occlusion means. Ported from the reference app's offset-search +
+    Newton refine, done in one vectorised scan (still image, no temporal).
+    """
+    h, w = d.shape
+    device = d.device
+    if chunk_rows is None:
+        chunk_rows = _chunk_rows(h, w)
+    # Signed left-eye offset (eye_sign=-1); the right eye is its exact negation.
+    a = 0.5 * strength * w * (d - conv) * edgeW.view(1, w)   # (H, W)
+    reach = int(a.abs().max().item()) + 2
+    T = 2 * reach + 1
+
+    u = torch.arange(w, device=device)
+    ti = torch.arange(-reach, reach + 1, device=device)      # long (indexing)
+    t = ti.float()                                           # float (e math)
+    # integer source columns for the scan: (W, T)
+    xs = (u.view(-1, 1) + ti.view(1, -1)).clamp(0, w - 1)    # (W, T)
+    a_flat = a.reshape(-1)
+    d_flat = d.reshape(-1)
+
+    x_final_l = torch.empty(h, w, device=device)
+    x_final_r = torch.empty(h, w, device=device)
+    rows = torch.arange(h, device=device)
+
+    for r0 in range(0, h, chunk_rows):
+        r1 = min(r0 + chunk_rows, h)
+        hb = r1 - r0
+        gi = rows[r0:r1].view(hb, 1, 1) * w + xs.view(1, w, T)  # (hb, W, T)
+        off_src = a_flat[gi]                                  # (hb, W, T)
+        d_src = d_flat[gi]                                    # (hb, W, T)
+
+        x_final_l[r0:r1] = _scan_eye(off_src, d_src, t, reach, w, u)
+        x_final_r[r0:r1] = _scan_eye(-off_src, d_src, t, reach, w, u)
+
+    gy = (torch.arange(h, device=device, dtype=torch.float32).view(-1, 1).expand(h, w)
+          * 2.0 / max(h - 1, 1)) - 1.0
+
+    outs = []
+    for x_final in (x_final_l, x_final_r):
+        gx = (x_final * 2.0 / max(w - 1, 1)) - 1.0
+        grid = torch.stack([gx, gy], -1).unsqueeze(0)        # (1, H, W, 2)
+        out = F.grid_sample(image.unsqueeze(0).float(), grid, mode="bilinear",
+                            padding_mode="border", align_corners=True)[0]
+        outs.append(out.clamp_(0.0, 1.0))
+    return outs
+
+
+def synthesize_stereo(
+    image: torch.Tensor,
+    depth: torch.Tensor,
+    strength: float = 0.010,
+    convergence: float | None = None,
+    max_depth_m: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Warp one view into rectified left/right images from metric depth.
+
+    Normalized-disparity model (matches the reference app's tuning):
+      - depth -> robust percentile [0,1] (1=near, 0=far)
+      - asymmetric RGB-guided bilateral refine (background-only smoothing)
+      - per-pixel shift = eye * 0.5 * strength * (d - convergence), solved
+        occlusion-aware (nearest-depth crossing wins)
+
+    Args:
+        image: (3, H, W) float in [0, 1].
+        depth: (H, W) metric depth, meters. inf/NaN (sky) clamped to max_depth_m.
+        strength: max total disparity as a fraction of width. 0.007 weak /
+            0.010 mid / 0.018 strong (reference presets).
+        convergence: depth (0=far, 1=near) that sits exactly on the screen
+            plane; nearer pops out, farther recedes. None = auto (20th
+            percentile of normalized depth, screen in the background side).
+        max_depth_m: clamp for sky/void depth. None = auto (99th percentile of
+            finite depth, clamped to 5-500m).
+    """
+    if max_depth_m is None:
+        max_depth_m = auto_max_depth_m(depth)
+    if convergence is None:
+        convergence = auto_convergence(depth, max_depth_m)
+
+    device = image.device
+
+    z = depth.to(device, dtype=torch.float32)
+    z = torch.where(torch.isfinite(z), z, torch.full_like(z, max_depth_m))
+    z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
+
+    d = _percentile_depth(z)
+    d = _asym_bilateral(d, image)
+    edgeW = _edge_fade(image.shape[-1], device)
+
+    return _warp_eyes(image, d, strength, convergence, edgeW)

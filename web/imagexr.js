@@ -44,7 +44,7 @@ app.registerExtension({
       });
 
       const distWidget = node.addWidget(
-        "number", "vr_distance_m", 3.0, null, { min: 1.5, max: 8.0, step: 0.5 }
+        "number", "vr_distance_m", 2.0, null, { min: 1.0, max: 8.0, step: 0.5 }
       );
       if (distWidget) distWidget.serialize = false;
 
@@ -70,7 +70,7 @@ app.registerExtension({
           await enterImageXR({
             left: node.__leftUrl,
             right: node.__rightUrl,
-            distance: +distWidget.value || 3.0,
+            distance: +distWidget.value || 2.0,
             passthrough: getPreferredPassthrough(),
           });
         } catch (e) {

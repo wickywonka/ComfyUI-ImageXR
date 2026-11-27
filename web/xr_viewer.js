@@ -135,6 +135,10 @@ export async function enterImageXR({ left, right, distance = 2.0, passthrough = 
   renderer.xr.setReferenceSpaceType("local");
   // 禁止边缘分辨率降低（foveated rendering）：three 默认 foveation=1.0（最大）。
   renderer.xr.setFoveation(0);
+  // 提高 eye buffer 分辨率：默认渲染 scale 1.0 = Quest 3 每眼 1680x1760；
+  // 物理分辨率 2064x2208 对应约 1.23-1.25。这里用 1.55 使 eye buffer 达到
+  // 物理分辨率的 1.25 倍：1680x1760 x 1.55 ≈ 2604x2728（即 2064x2208 x 1.25）。
+  renderer.xr.setFramebufferScaleFactor(1.55);
 
   // AR 模式下尝试启用 anchors：屏幕由锚定点钉在现实世界，跟着锚定点
   // 而不是原点重锚定的漂移。设备不支持时 session 照常建立，退回静态 placement。

@@ -27,9 +27,10 @@
  *   距离钳制在 [0.5, 8.0] 米（相对节点给定的 vr_distance_m 基线），按钮/光标同步跟随。
  * - 抓握键（xr-standard buttons[1]，squeeze）按住时：射线与屏幕墙面的交点作为抓点，
  *   手部跟随抓点拖动屏幕（平面内 x/y 平移，限位 1.2m × 0.9m），松开即停。
- * - 四角缩放手柄：射线指向四角把手（白色圆点，悬停变红变大），按住抓握键可拖拽缩放图片；
- *   以对角为轴（固定对边）按对角距离的实时比例缩放（钳制 0.3×–2.5×），屏幕/按钮/角把手/
- *   光标均同步跟随。未命中角点时退化为平移拖动。
+ * - 四角缩放手柄：扳机键（xr-standard buttons[0]，trigger）按住 + 射线指向角点时，
+ *   以**图片中心**为轴缩放（无论哪个角点触发，图片中心固定、四周向外或向内变化，钳制 0.3×–2.5×，且不能超过不压住按钮的上限）；
+ *   缩放时抓点等比缩放，按钮保持原始大小/位置。未命中角点时扳机无缩放。
+ *   把手为白色圆角直角 L 形线，悬停时放大。
  * - xr-standard buttons[5]（Quest 右手 B / 左手 Y）按下即退出 WebXR，沿边沿触发防连发。
  * - 不加载控制器 3D 模型（XRControllerModelFactory 需运行时从 CDN 拉资产，
  *   违反无联网原则），线框射线已足够瞄准。
@@ -48,6 +49,7 @@ const CORNERS = [
   { dirX: 1, dirY: -1 }, { dirX: -1, dirY: -1 },
 ];
 const CORNER_HIT_DIST = 0.25;
+const HANDLE_SIZE = 0.14;      // 角点把手平面边长（米）
 const COLOR_IDLE = 0xffffff;
 const COLOR_HIT = 0xff4444;
 
@@ -210,20 +212,27 @@ export async function enterImageXR({ left, right, distance = 2.0, passthrough = 
   screen.position.set(0, 0, 0);
   screenGroup.add(screen);
 
-  // 四角缩放把手：按抓握键 + 指向角点 → 以对角为轴缩放整张图片
+  // 四角缩放把手：扳机键（buttons[0] = trigger）按住 + 指向角点 → 以对角为轴缩放整张图片。
+  // 把手为白色圆角直角 L 形线（texture 的 elbow 在右上、两臂朝左/朝下）；
+  // mesh.scale 用 ±1 镜像对齐各角点，mesh 中心 = 角点 - dir * 半边（使 elbow 精确贴住角点）。
+  const handleTex = makeCornerHandleTexture();
   const cornerHandles = CORNERS.map((c) => {
     const mesh = new THREE.Mesh(
-      new THREE.CircleGeometry(0.05, 20),
-      new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide })
+      new THREE.PlaneGeometry(HANDLE_SIZE, HANDLE_SIZE),
+      new THREE.MeshBasicMaterial({ map: handleTex, transparent: true, side: THREE.DoubleSide })
     );
-    mesh.position.set(c.dirX * SCREEN_W_M / 2, c.dirY * screenH / 2, 0.02);
+    mesh.position.set(c.dirX * (SCREEN_W_M / 2 - HANDLE_SIZE / 2), c.dirY * (screenH / 2 - HANDLE_SIZE / 2), 0.02);
+    mesh.scale.set(c.dirX, c.dirY, 1);
     mesh.visible = false;
     screenGroup.add(mesh);
     return { mesh, dirX: c.dirX, dirY: c.dirY };
   });
 
   // 屏幕下方两个按钮：切换透视（左，绿）+ 退出 VR（右，红）。
-  let btnY = -screenH / 2 - BTN.gap - BTN.h / 2;
+  // 按钮保持原始大小/位置（不随图片缩放）。
+  const btnY = -screenH / 2 - BTN.gap - BTN.h / 2;
+  // 图片底边不得压住按钮：scale < 1 + 2*(gap - 安全边距)/screenH
+  const maxScale = 1 + 2 * (BTN.gap - 0.02) / screenH;
   const exitX = BTN.w / 2 + BTN.pairGap / 2;
   const toggleX = -exitX;
   const exitMat = new THREE.MeshBasicMaterial({ map: makeButtonTexture("退出 VR", "rgba(160,30,30,0.92)") });
@@ -332,10 +341,10 @@ export async function enterImageXR({ left, right, distance = 2.0, passthrough = 
   let moveOffset = 0;   // + 表示朝头部方向前进（距离变近）
   let smoothStick = 0;
   let dragX = 0, dragY = 0;   // 屏幕在空间中的 x/y 偏移（抓握拖动产生）
-  let dragging = false;
+  let panDragging = false;    // 抓握平移拖动进行中
   let dragAnchor = null;      // 抓点相对屏幕中心的 (x, y)
   let screenScale = 1.0;      // 四角拖拽缩放倍率（1.0 = 默认）
-  let resizeCorner = null;    // 抓握开始时命中的角点（空 = 平移拖动）
+  let resizeCorner = null;    // 扳机缩放命中的角点（空 = 未缩放）
   let hoverCornerIdx = -1;
   const exitLatch = [false, false];
 
@@ -409,15 +418,16 @@ export async function enterImageXR({ left, right, distance = 2.0, passthrough = 
     const baseZ = anchor ? anchor.z : -distance;
     const planeZ = baseZ + moveOffset;
 
-    // 按当前缩放倍率同步屏幕/按钮/四角把手尺寸
+    // 按当前缩放倍率同步屏幕与四角把手（按钮保持原始大小/位置，不随缩放变化）
     const curW = SCREEN_W_M * screenScale;
     const curH = screenH * screenScale;
-    btnY = -curH / 2 - BTN.gap - BTN.h / 2;
+    const curHandle = HANDLE_SIZE * screenScale;
     screen.scale.set(screenScale, screenScale, 1);
-    exit.position.set(exitX, btnY, 0);
-    toggle.position.set(toggleX, btnY, 0);
     for (const h of cornerHandles) {
-      h.mesh.position.set(h.dirX * curW / 2, h.dirY * curH / 2, 0.02);
+      h.mesh.position.set(
+        h.dirX * (curW / 2 - curHandle / 2),
+        h.dirY * (curH / 2 - curHandle / 2),
+        0.02);
     }
     hoverCornerIdx = -1;
 
@@ -449,7 +459,8 @@ export async function enterImageXR({ left, right, distance = 2.0, passthrough = 
       return { x: _origin.x + _dir.x * t, y: _origin.y + _dir.y * t, t };
     };
 
-    let gripActive = false;
+    let squeezeActive = false;
+    let triggerActive = false;
 
     for (let i = 0; i < controllers.length; i++) {
       const { controller, ray, cursor } = controllers[i];
@@ -461,48 +472,48 @@ export async function enterImageXR({ left, right, distance = 2.0, passthrough = 
       }
       const hitPoint = screenHit(src);
 
-      // 抓握键（buttons[1] = squeeze）：按抓点拖屏；命中四角时按角缩放图片
       const gp = src.gamepad;
       const gripBtn = gp && gp.buttons && gp.buttons[1];
-      if (gripBtn && (gripBtn.pressed || (gripBtn.value || 0) > 0.3) && hitPoint) {
-        gripActive = true;
-        if (!dragging) {
-          dragging = true;
-          const localX = hitPoint.x - (dragX + gx);
-          const localY = hitPoint.y - (dragY + gy);
+      const triggerBtn = gp && gp.buttons && gp.buttons[0];
+      const squeezeOn = !!(gripBtn && (gripBtn.pressed || (gripBtn.value || 0) > 0.3));
+      const triggerOn = !!(triggerBtn && (triggerBtn.pressed || (triggerBtn.value || 0) > 0.3));
+      if (squeezeOn) squeezeActive = true;
+      if (triggerOn) triggerActive = true;
+
+      // 扳机键（buttons[0] = trigger）：命中四角时按**屏幕中心**轴缩放图片
+      // （图片中心固定，无论从哪个角触发，四周向外或向内变化）
+      if (triggerOn && hitPoint) {
+        const localX = hitPoint.x - (dragX + gx);
+        const localY = hitPoint.y - (dragY + gy);
+        if (!resizeCorner) {
           let bestCorner = null;
           let bestDist = Infinity;
-          for (let i = 0; i < CORNERS.length; i++) {
-            const c = CORNERS[i];
+          for (let j = 0; j < CORNERS.length; j++) {
+            const c = CORNERS[j];
             const d = Math.hypot(localX - c.dirX * curW / 2, localY - c.dirY * curH / 2);
-            if (d < CORNER_HIT_DIST && d < bestDist) { bestDist = d; bestCorner = i; }
+            if (d < CORNER_HIT_DIST && d < bestDist) { bestDist = d; bestCorner = j; }
           }
           if (bestCorner !== null) {
-            const c = CORNERS[bestCorner];
-            const oppLocalX = -c.dirX * curW / 2;
-            const oppLocalY = -c.dirY * curH / 2;
+            const centerX = dragX + gx, centerY = dragY + gy;
             resizeCorner = {
-              dirX: c.dirX, dirY: c.dirY,
-              pinnedX: (dragX + gx) + oppLocalX,   // 对角固定的世界坐标
-              pinnedY: (dragY + gy) + oppLocalY,
-              diag: Math.hypot(curW, curH),
+              dirX: CORNERS[bestCorner].dirX,
+              dirY: CORNERS[bestCorner].dirY,
+              centerX, centerY,
+              startScale: screenScale,   // 抓握瞬间的缩放倍率（避免缩放后再抓先复位）
+              dist0: Math.max(Math.hypot(hitPoint.x - centerX, hitPoint.y - centerY), 1e-3),
             };
-          } else {
-            resizeCorner = null;
-            dragAnchor = { x: hitPoint.x - (dragX + gx), y: hitPoint.y - (dragY + gy) };
           }
-        } else if (resizeCorner) {
-          const distNow = Math.hypot(hitPoint.x - resizeCorner.pinnedX, hitPoint.y - resizeCorner.pinnedY);
-          const newScale = THREE.MathUtils.clamp(distNow / resizeCorner.diag, 0.3, 2.5);
-          const newW = SCREEN_W_M * newScale;
-          const newH = screenH * newScale;
-          dragX = THREE.MathUtils.clamp(
-            resizeCorner.pinnedX + resizeCorner.dirX * newW / 2 - gx,
-            -DRAG_LIMIT_X, DRAG_LIMIT_X);
-          dragY = THREE.MathUtils.clamp(
-            resizeCorner.pinnedY + resizeCorner.dirY * newH / 2 - gy,
-            -DRAG_LIMIT_Y, DRAG_LIMIT_Y);
-          screenScale = newScale;
+        } else {
+          const distNow = Math.hypot(hitPoint.x - resizeCorner.centerX, hitPoint.y - resizeCorner.centerY);
+          screenScale = THREE.MathUtils.clamp(resizeCorner.startScale * distNow / resizeCorner.dist0, 0.3, Math.min(2.5, maxScale));
+        }
+      }
+
+      // 抓握键（buttons[1] = squeeze）：平移拖动整张屏幕（不参与四角缩放）
+      if (squeezeOn && hitPoint && !resizeCorner) {
+        if (!panDragging) {
+          panDragging = true;
+          dragAnchor = { x: hitPoint.x - (dragX + gx), y: hitPoint.y - (dragY + gy) };
         } else {
           dragX = THREE.MathUtils.clamp(hitPoint.x - dragAnchor.x - gx, -DRAG_LIMIT_X, DRAG_LIMIT_X);
           dragY = THREE.MathUtils.clamp(hitPoint.y - dragAnchor.y - gy, -DRAG_LIMIT_Y, DRAG_LIMIT_Y);
@@ -559,18 +570,20 @@ export async function enterImageXR({ left, right, distance = 2.0, passthrough = 
       }
     }
 
-    if (!gripActive) {
-      dragging = false;
+    if (!squeezeActive) {
+      panDragging = false;
       dragAnchor = null;
-      resizeCorner = null;
     }
+    if (!triggerActive) resizeCorner = null;
 
     // 角把手默认隐藏，仅当指针悬停在角点上时显示并高亮
     for (let i = 0; i < cornerHandles.length; i++) {
+      const h = cornerHandles[i];
       const active = i === hoverCornerIdx;
-      cornerHandles[i].mesh.visible = active;
-      cornerHandles[i].mesh.material.color.setHex(active ? 0xff4444 : 0xffffff);
-      cornerHandles[i].mesh.scale.setScalar(active ? 1.6 : 1.0);
+      h.mesh.visible = active;
+      h.mesh.material.color.setHex(0xffffff);   // 抓点始终白色
+      const s = screenScale * (active ? 1.6 : 1.0);   // 抓点等比缩放
+      h.mesh.scale.set(h.dirX * s, h.dirY * s, 1);
     }
 
     // 屏幕保持空间锁定：无锚点时固定在 local 参考空间；有锚点时跟随锚点
@@ -590,6 +603,30 @@ export async function enterImageXR({ left, right, distance = 2.0, passthrough = 
 
 export function isImageXRActive() {
   return active !== null && active.running;
+}
+
+function makeCornerHandleTexture() {
+  // 白色圆角直角 L 形线：elbow 在画布右上角附近，两臂朝左和朝下（面向屏幕内侧）。
+  // lineJoin=round + lineCap=round 让拐角和线头都是圆角。
+  const size = 128;
+  const c = document.createElement("canvas");
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext("2d");
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 16;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  const margin = 12;
+  const arm = 88;
+  ctx.beginPath();
+  ctx.moveTo(size - margin - arm, margin);
+  ctx.lineTo(size - margin, margin);
+  ctx.lineTo(size - margin, margin + arm);
+  ctx.stroke();
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
 }
 
 function makeButtonTexture(label, fillStyle) {

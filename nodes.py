@@ -147,9 +147,6 @@ def _estimate_depth(rgb: torch.Tensor, model: str, pixels_mp: float):
     return depth, result.focallength_px
 
 
-_CURVE_LABELS = ("linear", "inverse", "log")
-
-
 def _status_extra(meta):
     """Compact consistency/hole note for the status line and the optional mask."""
     c = meta.get("consistency")
@@ -339,13 +336,6 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                             "and gain curve) plus the frontal forehead bump (elliptical Gaussian bump). "
                             "low = subtle (default) / medium = stronger / high = max / off = skipped.",
                 ),
-                io.Combo.Input(
-                    "depth_curve", options=list(_CURVE_LABELS), default="log",
-                    tooltip="Depth normalization curve: log (default, -log z, more even near/far "
-                            "balance) / inverse (1/z, closest to true parallax) / linear (raw metric "
-                            "depth). Applied at the percentile-normalization step.",
-                    advanced=True,
-                ),
                 io.Mask.Input(
                     "mask", optional=True,
                     tooltip="Subject mask (white = subject). When provided, subject stretching / frontal "
@@ -369,10 +359,10 @@ class ImageXR_DepthToStereo(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, depth, mask=None, strength=0.018, subject_enhance="low", depth_curve="log"):
+    def fingerprint_inputs(cls, image, depth, mask=None, strength=0.018, subject_enhance="low"):
         # Connected inputs (image/depth/mask) are skipped by the framework;
         # only the widgets that change the render need to be fingerprinted.
-        return [strength, _enhance_tier(subject_enhance), depth_curve]
+        return [strength, _enhance_tier(subject_enhance)]
 
     @classmethod
     def execute(cls, image, depth, mask=None, strength=0.018, subject_enhance="low", depth_curve="log") -> io.NodeOutput:
@@ -433,13 +423,6 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                             "and gain curve) plus the frontal forehead bump (elliptical Gaussian bump). "
                             "low = subtle (default) / medium = stronger / high = max / off = skipped.",
                 ),
-                io.Combo.Input(
-                    "depth_curve", options=list(_CURVE_LABELS), default="log",
-                    tooltip="Depth normalization curve: log (default, -log z, more even near/far "
-                            "balance) / inverse (1/z, closest to true parallax) / linear (raw metric "
-                            "depth). Applied at the percentile-normalization step.",
-                    advanced=True,
-                ),
                 io.Float.Input(
                     "pixels_mp", default=2.0, min=0.0, max=64.0, step=0.5,
                     tooltip="Working resolution budget for the depth estimation stage, in millions of pixels "
@@ -469,12 +452,12 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, model, strength, subject_enhance, pixels_mp, mask=None, depth_curve="log"):
+    def fingerprint_inputs(cls, image, model, strength, subject_enhance, pixels_mp, mask=None):
         # The default signature only carries the model filename; track size/mtime
         # of the weight file (and the shared FOV checkpoint) so that replacing a
         # same-named file also invalidates the cache. The pixel budget must be
         # part of the fingerprint or changing it leaves stale results.
-        return [*fingerprint_model_files(model), pixels_mp, _enhance_tier(subject_enhance), depth_curve]
+        return [*fingerprint_model_files(model), pixels_mp, _enhance_tier(subject_enhance)]
 
     @classmethod
     def execute(cls, image, model, strength, subject_enhance, pixels_mp, mask=None, depth_curve="log") -> io.NodeOutput:

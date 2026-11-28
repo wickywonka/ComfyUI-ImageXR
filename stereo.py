@@ -83,9 +83,20 @@ def _local_subject_stretch(d: torch.Tensor, fg: torch.Tensor | None = None, low_
     lo, hi = torch.quantile(d[mask], torch.tensor([0.05, 0.95], device=d.device))
     if hi - lo < 1e-4:
         return d
+    t_base = ((d[mask] - lo) / (hi - lo)).clamp(0.0, 1.0)
+    # Cap how many subject pixels lose their gradient to the hard [0,1] clip:
+    # when the gain curve pushes more than ~35% of the subject past the bounds
+    # (extreme gain on a compact subject), back the gain off until the tail
+    # stays inside the envelope. Rare in practice; no effect for low/medium.
+    gain_eff = gain
+    t = 0.5 + (t_base - 0.5) * gain_eff
+    for _ in range(4):
+        clip_frac = ((t < 0.0) | (t > 1.0)).float().mean().item()
+        if clip_frac <= 0.35 or gain_eff <= 0.5:
+            break
+        gain_eff *= 0.75
+        t = 0.5 + (t_base - 0.5) * gain_eff
     out = d.clone()
-    t = ((d[mask] - lo) / (hi - lo)).clamp(0.0, 1.0)
-    t = 0.5 + (t - 0.5) * gain
     t = t.clamp(0.0, 1.0)
     out[mask] = out_lo + (out_hi - out_lo) * t
     return out
@@ -109,6 +120,11 @@ def _frontal_bump(d: torch.Tensor, fg: torch.Tensor | None = None, low_thresh: f
     x0, x1 = xs.min(), xs.max()
     h = y1 - y0 + 1
     w = x1 - x0 + 1
+    # Frontal bump is a portrait-subject prior (face/chest relief). A subject
+    # much wider than tall (landscape, vehicle, scene) would get a misplaced
+    # bump; skip it there rather than invent relief that is not there.
+    if w > h * 1.1:
+        return d
     cy = y0 + cy_frac * h
     cx = x0 + 0.5 * w
     sy = sigma_frac * h
@@ -130,20 +146,26 @@ def auto_max_depth_m(depth: torch.Tensor) -> float:
     return min(max(far, 1.0), 500.0)
 
 
-def auto_convergence(depth: torch.Tensor, max_depth_m: float, fg: torch.Tensor | None = None) -> float:
-    """Screen-plane depth (0=far, 1=near) derived from the subject: the median
-    normalized depth of the foreground region (explicit foreground mask when
-    given, else d > 0.5). The screen plane then cuts through the subject, so its
-    silhouette and internal gradient sit around the plane and the background
-    recedes behind it. Falls back to the overall 20th percentile when no
+def _subject_median(d: torch.Tensor, fg: torch.Tensor | None = None) -> float:
+    """Screen-plane depth (0=far, 1=near) for an already-normalized depth map:
+    the median depth over the foreground region (explicit foreground mask when
+    given, else d > 0.5). Falls back to the overall 20th percentile when no
     foreground is detected."""
-    z = torch.where(torch.isfinite(depth), depth, torch.full_like(depth, max_depth_m))
-    z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
-    d = _percentile_depth(z)
     subj = fg.bool() if fg is not None else (d > 0.5)
     if subj.sum().item() < 100:
         return float(torch.quantile(d.flatten(), 0.20))
     return float(torch.quantile(d[subj], 0.50))
+
+
+def auto_convergence(depth: torch.Tensor, max_depth_m: float, fg: torch.Tensor | None = None) -> float:
+    """Screen-plane depth (0=far, 1=near) derived from raw metric depth: the
+    median normalized depth of the foreground region. Kept for callers/tests
+    that need a convergence value from the un-enhanced depth; the synthesis
+    pipeline computes convergence on the final, post-enhancement depth."""
+    z = torch.where(torch.isfinite(depth), depth, torch.full_like(depth, max_depth_m))
+    z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
+    d = _percentile_depth(z)
+    return _subject_median(d, fg)
 
 
 
@@ -173,13 +195,19 @@ def _gaussian_blur(d: torch.Tensor, sigma: float = 2.0, kernel_size: int = 5) ->
 
 
 def _asym_bilateral(d: torch.Tensor, guide: torch.Tensor, sigma_r: float = 0.08,
-                    chunk_rows: int | None = None) -> torch.Tensor:
+                    chunk_rows: int | None = None, fg: torch.Tensor | None = None) -> torch.Tensor:
     """Edge-preserving depth refine that only borrows from FARTHER neighbours.
 
     Ported from the reference app's kBilateralFragment (asymmetric gate,
     Zhang & Tam 2005): a background pixel never inherits a foreground depth, so
     the near/far transition is pushed onto the background side where it also
     hides disocclusion. 5x5 diamond, RGB-guided, at depth resolution.
+
+    When an explicit foreground mask is given, a foreground pixel only ever
+    borrows from foreground neighbours, so the near/far transition stays on the
+    background side instead of contracting the subject's contour toward the
+    background. Without a mask no foreground prior exists and the asymmetric
+    gate applies as before.
 
     Rows are independent; processing in chunks keeps peak memory bounded on
     large images without changing any per-row arithmetic.
@@ -205,6 +233,9 @@ def _asym_bilateral(d: torch.Tensor, guide: torch.Tensor, sigma_r: float = 0.08,
     pw = w + 4
     pad_d = F.pad(d.view(1, 1, h, w), (2, 2, 2, 2), mode="replicate")[0, 0].view(-1)
     pad_g = F.pad(guide.reshape(1, 3, h, w), (2, 2, 2, 2), mode="replicate")  # (1,3,h+4,w+4)
+    fg_f = fg.bool().float() if fg is not None else None
+    pad_fg = (F.pad(fg_f.view(1, 1, h, w), (2, 2, 2, 2), mode="replicate")[0, 0].view(-1)
+              if fg_f is not None else None)
     pix = (torch.arange(w, device=device) + 2).view(1, w, 1) + dx.view(1, 1, -1)  # (1,w,K)
 
     out = torch.empty_like(d)
@@ -219,6 +250,13 @@ def _asym_bilateral(d: torch.Tensor, guide: torch.Tensor, sigma_r: float = 0.08,
         dd = d_nb.unsqueeze(-1) - d[r0:r1].view(hb, w, 1, 1)       # (hb,w,K,1); >0 = nearer neighbour
         # Asymmetric gate: drop NEARER neighbours (only borrow from farther ones).
         asym = 1.0 - _smoothstep(dd, 0.0, asym_cut)
+        if fg_f is not None:
+            # Foreground pixel borrows only from foreground neighbours; the
+            # background side keeps the asymmetric (farther-only) gate so the
+            # contour stays crisp and never contracts toward the background.
+            is_fg = fg_f[r0:r1].view(hb, w, 1, 1) > 0.5
+            nb_fg = pad_fg[idx].unsqueeze(-1) > 0.5
+            asym = torch.where(is_fg, asym * nb_fg, asym)
         col_diff = guide[:, r0:r1].permute(1, 2, 0).reshape(hb, w, 1, 3) - g_nb  # (hb,w,K,3)
         wgt = asym * torch.exp(-off2.view(1, 1, -1, 1) * inv_2ss
                                - (col_diff * col_diff).sum(-1, keepdim=True) * inv_2sr)
@@ -238,6 +276,20 @@ def _asym_bilateral(d: torch.Tensor, guide: torch.Tensor, sigma_r: float = 0.08,
         out_b = torch.where(edge_amt > 1e-4, out_b + edge_amt * (snapped - out_b), out_b)
         out[r0:r1] = out_b
     return out
+
+
+def _adaptive_blur(d: torch.Tensor, edge_map: torch.Tensor,
+                   sigma: float = 2.0, kernel_size: int = 5) -> torch.Tensor:
+    """Gaussian smoothing that weakens near hard depth boundaries.
+
+    Interior stays fully smoothed (the comb-tooth fix); strong edges keep most
+    of their original depth so silhouettes stay crisp instead of being smeared
+    into a widened transition band. A partial smoothing is kept at the edge so
+    single-texel steps still shed teeth.
+    """
+    protection = edge_map * 0.6
+    smooth = _gaussian_blur(d, sigma=sigma, kernel_size=kernel_size)
+    return smooth * (1.0 - protection) + d * protection
 
 
 def _edge_fade(w: int, device) -> torch.Tensor:
@@ -294,21 +346,28 @@ def _edge_suppress(d: torch.Tensor, width: int = 13) -> torch.Tensor:
 
 
 def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
-               conv: float, edgeW: torch.Tensor, chunk_rows: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+               conv: float, edgeW: torch.Tensor, chunk_rows: int | None = None,
+               edge_map: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Occlusion-aware inverse gather for both eyes, sharing the row-wise gathers.
 
     For each output column u, solve  e(t) = t + K*(d(u+t) - conv) = 0  over the
     disparity span and keep the crossing with the NEAREST (largest) depth — that
     is what occlusion means. Ported from the reference app's offset-search +
     Newton refine, done in one vectorised scan (still image, no temporal).
+
+    edge_map (a 0..1 ramp, high along hard depth boundaries) is only an
+    auxiliary stabiliser: it shrinks the shift near silhouettes so the crossing
+    scan has less work to do.
     """
     h, w = d.shape
     device = d.device
     if chunk_rows is None:
         chunk_rows = _chunk_rows(h, w)
+    if edge_map is None:
+        edge_map = _edge_suppress(d)
     # Signed left-eye offset (eye_sign=-1); the right eye is its exact negation.
     a = 0.5 * strength * w * (d - conv) * edgeW.view(1, w)   # (H, W)
-    a = a * (1.0 - 0.95 * _edge_suppress(d))
+    a = a * (1.0 - 0.95 * edge_map)
     reach = int(a.abs().max().item()) + 2
     T = 2 * reach + 1
 
@@ -355,18 +414,22 @@ def synthesize_stereo(
     max_depth_m: float | None = None,
     fg: torch.Tensor | None = None,
     subject_enhance="low",
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Warp one view into rectified left/right images from metric depth.
 
     Normalized-disparity model:
       - depth -> robust percentile [0,1] (1=near, 0=far)
       - subject-local stretch (interior gradient spreads over [lo, 1.0],
         plus a gain curve amplifying mid-range slope)
-      - frontal-portrait elliptical bump (face/chest relief)
+      - frontal-portrait elliptical bump (face/chest relief, skipped for
+        landscape subjects)
       (the two subject-enhancement steps, skipped when subject_enhance is off)
-      - asymmetric RGB-guided bilateral refine (background-only smoothing)
-      - 5x5 Gaussian smoothing over the bilateral depth (σ=2 texels,
-        standalone pass — removes silhouette comb teeth)
+      - asymmetric RGB-guided bilateral refine (background-only smoothing; with
+        an explicit foreground mask, foreground borrows only from foreground)
+      - edge-adaptive Gaussian (interior full smooth, silhouettes keep their
+        depth so the contour stays crisp)
+      - screen plane from the FINAL depth (auto: subject median; explicit
+        value kept), then the whole scene recedes by DEPTH_PUSH_BACK
       - per-pixel shift = eye * 0.5 * strength * (d - convergence), solved
         occlusion-aware (nearest-depth crossing wins)
 
@@ -376,20 +439,21 @@ def synthesize_stereo(
         strength: max total disparity as a fraction of width. 0.007 weak /
             0.010 mid / 0.018 strong (reference presets).
         convergence: depth (0=far, 1=near) that sits exactly on the screen
-            plane; nearer pops out, farther recedes. None = auto (median of
-            normalized depth over the foreground region).
+            plane; nearer pops out, farther recedes. None = auto (median of the
+            final normalized depth over the foreground region).
         max_depth_m: clamp for sky/void depth. None = auto (99th percentile of
             finite depth, clamped to 5-500m).
-        fg: optional foreground mask (H, W), bool/float; the subject region for
-            depth normalization, subject stretch, frontal bump and convergence
-            estimation. None = whole image.
+        fg: optional foreground mask (H, W), bool/float; the subject region
+            for subject stretch, frontal bump, bilateral foreground protection
+            and the auto screen-plane estimation. None = whole image.
         subject_enhance: "low" / "medium" / "high" / "off" (legacy boolean True
             maps to "low", False to "off"). "off" skips both steps.
+
+    Returns (left, right, meta) where meta carries the convergence and
+    max_depth_m actually used.
     """
     if max_depth_m is None:
         max_depth_m = auto_max_depth_m(depth)
-    if convergence is None:
-        convergence = auto_convergence(depth, max_depth_m, fg=fg)
 
     device = image.device
 
@@ -404,9 +468,25 @@ def synthesize_stereo(
                                    out_lo=preset["stretch_out_lo"], out_hi=preset["stretch_out_hi"],
                                    gain=preset["stretch_gain"])
         d = _frontal_bump(d, fg=fg, amp=preset["bump_amp"], lo_ref=preset["bump_lo_ref"])
+
+    d = _asym_bilateral(d, image, fg=fg)
+    # Blur uses the pre-blur edge map so strong edges keep most of their depth;
+    # the warp suppression (edge_map below) is computed AFTER the smoothing,
+    # like the original full-Gaussian path — a sharp edge map over a smooth
+    # depth concentrates the shift discontinuity and makes the crossing scan
+    # jitter (teeth) while pulling the silhouette inward.
+    edge_map0 = _edge_suppress(d)
+    d = _adaptive_blur(d, edge_map0)
+    edge_map = _edge_suppress(d)
+
+    # Screen plane comes from the depth actually used for the warp (post
+    # enhancement and smoothing), not from the raw percentile depth; the
+    # explicit DEPTH_PUSH_BACK then recedes the whole scene relative to it.
+    if convergence is None:
+        convergence = _subject_median(d, fg)
     d = d - DEPTH_PUSH_BACK
-    d = _asym_bilateral(d, image)
-    d = _gaussian_blur(d)
     edgeW = _edge_fade(image.shape[-1], device)
 
-    return _warp_eyes(image, d, strength, convergence, edgeW)
+    left, right = _warp_eyes(image, d, strength, convergence, edgeW, edge_map=edge_map)
+    meta = {"convergence": convergence, "max_depth_m": max_depth_m}
+    return left, right, meta

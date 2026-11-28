@@ -12,7 +12,7 @@ from comfy import model_management as mm
 
 from .depth import create_estimator, fingerprint_model_files, list_model_files
 from .stereo import (
-    synthesize_stereo, auto_convergence, auto_max_depth_m, subject_enhance_preset,
+    synthesize_stereo, auto_max_depth_m, subject_enhance_preset,
     SUBJECT_ENHANCE_TIERS,
 )
 
@@ -167,8 +167,8 @@ def _synthesize_stereo(image, depth, mask, strength, subject_enhance):
 
     max_depth_m = auto_max_depth_m(depth)
 
-    # 主体掩码：显式 mask 或 RGBA 源的 Alpha 通道。深度统计、主体拉伸、前额凸起
-    # 和收敛平面都以它为依据（人物本身的深度分布而非整图）。
+    # 主体掩码：显式 mask 或 RGBA 源的 Alpha 通道。主体拉伸、前额凸起和收敛平面
+    # 都以它为依据（人物本身的深度分布而非整图）。
     # 注意：显式 mask 只聚焦深度统计，不产出透明通道 —— 背景保留；
     # 只有 RGBA 源图会把 Alpha 带入输出（透明背景 / 透视模式）。
     fg_src = None
@@ -188,19 +188,17 @@ def _synthesize_stereo(image, depth, mask, strength, subject_enhance):
     if fg is not None and fg.sum().item() < 100:
         fg = None  # 主体区域太碎，回退全图统计
 
-    convergence = auto_convergence(depth, max_depth_m, fg=fg)
-
     device = mm.get_torch_device()
     if device.type != "cpu":
-        left, right = synthesize_stereo(
-            rgb.to(device), depth.to(device), strength, convergence, max_depth_m,
+        left, right, meta = synthesize_stereo(
+            rgb.to(device), depth.to(device), strength, None, max_depth_m,
             fg=fg.to(device) if fg is not None else None,
             subject_enhance=subject_enhance,
         )
         left, right = left.cpu(), right.cpu()
     else:
-        left, right = synthesize_stereo(
-            rgb, depth, strength, convergence, max_depth_m, fg=fg,
+        left, right, meta = synthesize_stereo(
+            rgb, depth, strength, None, max_depth_m, fg=fg,
             subject_enhance=subject_enhance,
         )
     if alpha_composite:
@@ -211,11 +209,7 @@ def _synthesize_stereo(image, depth, mask, strength, subject_enhance):
         ], dim=2)  # (4, H, 2W): left/right side by side, RGBA instead of RGB
     else:
         stereo = torch.cat([left, right], dim=2)  # (3, H, 2W) 左右并排
-    meta = {
-        "convergence": convergence,
-        "max_depth_m": max_depth_m,
-        "alpha_composite": alpha_composite,
-    }
+    meta["alpha_composite"] = alpha_composite
     return stereo, meta
 
 

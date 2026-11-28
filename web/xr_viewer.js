@@ -41,6 +41,12 @@
 import * as THREE from "./vendor/three.module.js";
 
 let active = null;
+// 与 ComfyUI 前端自动检测的语言一致：跟随浏览器语言（zh → 中文，其余 → 英文）
+const isZh = () =>
+  (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language])
+    .some((l) => (l || "").toLowerCase().startsWith("zh"));
+const pick = (zh, en) => (isZh() ? zh : en);
+
 let preferredPassthrough = false;   // 记住用户上次的透视偏好，节点按钮重进时沿用
 
 // 虚拟屏幕按「人像等值」恒定高度：人像 1.7m 站 1.5m 处，画面人物占高 90%
@@ -83,12 +89,12 @@ export function closeActiveXR() {
  */
 export async function enterImageXR({ left, right, distance = 1.5, passthrough = false, onEnd }) {
   if (active) await active.close();
-  if (!("xr" in navigator)) throw new Error("此浏览器不支持 WebXR");
+  if (!("xr" in navigator)) throw new Error(pick("此浏览器不支持 WebXR", "This browser does not support WebXR"));
 
   const arSupported = await navigator.xr.isSessionSupported("immersive-ar");
   const vrSupported = await navigator.xr.isSessionSupported("immersive-vr");
   if (!arSupported && !vrSupported) {
-    throw new Error("设备不支持 immersive-ar / immersive-vr 会话");
+    throw new Error(pick("设备不支持 immersive-ar / immersive-vr 会话", "This device does not support immersive-ar / immersive-vr sessions"));
   }
   const mode = arSupported ? "immersive-ar" : "immersive-vr";
   if (passthrough && !arSupported) passthrough = false;
@@ -134,7 +140,7 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
     await session.requestReferenceSpace("local-floor");
   } catch (e) {
     refSpaceType = "local";
-    console.warn("[ImageXR] 设备不支持 local-floor，回退到 local 参考空间。");
+    console.warn("[ImageXR] " + pick("设备不支持 local-floor，回退到 local 参考空间。", "Device does not support local-floor, falling back to local reference space."));
   }
   renderer.xr.setReferenceSpaceType(refSpaceType);
 
@@ -316,13 +322,13 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
   const blend = session.environmentBlendMode;
   console.log(`[ImageXR] mode=${session.mode} environmentBlendMode=${blend}`);
   if (passthrough && blend !== "alpha-blend" && blend !== "additive") {
-    console.warn("[ImageXR] 请求了透视但 environmentBlendMode=" + blend +
-      "，see-through 无法生效。请检查头显系统设置里的透视/passthrough 开关。");
+    console.warn("[ImageXR] " + pick("请求了透视但 environmentBlendMode=" + blend + "，see-through 无法生效。请检查头显系统设置里的透视/passthrough 开关。",
+      "Perspective requested but environmentBlendMode=" + blend + ", so see-through cannot work. Check the passthrough / perspective switch in the headset system settings."));
   }
 
   function togglePassthrough() {
     if (!state.arSupported) {
-      console.warn("[ImageXR] 设备不支持 immersive-ar，无法切换透视。");
+      console.warn("[ImageXR] " + pick("设备不支持 immersive-ar，无法切换透视。", "Device does not support immersive-ar, cannot toggle perspective."));
       return;
     }
     state.passthrough = !state.passthrough;
@@ -331,10 +337,10 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
     renderer.setClearColor(0x000000, state.passthrough ? 0 : 1);
     if (state.passthrough) {
       const blend2 = session.environmentBlendMode;
-      console.log(`[ImageXR] 透视开启 environmentBlendMode=${blend2}`);
+      console.log("[ImageXR] " + pick("透视开启", "perspective on") + " environmentBlendMode=" + blend2);
       if (blend2 !== "alpha-blend" && blend2 !== "additive") {
-        console.warn("[ImageXR] environmentBlendMode=" + blend2 +
-          "，see-through 无法生效。请检查头显系统设置里的透视/passthrough 开关。");
+        console.warn("[ImageXR] " + pick("environmentBlendMode=" + blend2 + "，see-through 无法生效。请检查头显系统设置里的透视/passthrough 开关。",
+          "see-through cannot work with environmentBlendMode=" + blend2 + ". Check the passthrough / perspective switch in the headset system settings."));
       }
     }
   }
@@ -691,7 +697,7 @@ function loadTexture(src) {
       t.needsUpdate = true;
       res(t);
     };
-    img.onerror = () => rej(new Error("图像加载失败（先运行一次 ImageXR 节点）: " + src));
+    img.onerror = () => rej(new Error(pick("图像加载失败（先运行一次 ImageXR 节点）: ", "Failed to load image (run the ImageXR node first): ") + src));
     img.src = src;
   });
 }

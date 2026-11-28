@@ -1,12 +1,18 @@
 /**
  * ImageXR — 给 ImageXR_VR_Viewer 节点加立体图预览 + 「Web XR」按钮。
- * 头显浏览器直接打开 ComfyUI 页面（http://localhost:8188，adb reverse），
+ * 头显浏览器打开 ComfyUI 页面（HTTPS 安全上下文），
  * 点按钮在当前页内拉起 immersive-vr / immersive-ar 会话，XR 合成器接管整屏；
  * 退出后回到 ComfyUI 界面。透视（AR）开关在 VR 场景内切换（无退出/重进），不在节点上。
  * 节点每跑一次就覆盖 output/imagexr/latest/{left,right,stereo}.png。
  */
 import { app } from "../../../scripts/app.js";
 import { enterImageXR, isImageXRActive, closeActiveXR, getPreferredPassthrough } from "./xr_viewer.js";
+
+// 与 ComfyUI 前端自动检测的语言一致：跟随浏览器语言（zh → 中文，其余 → 英文）
+const isZh = () =>
+  (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language])
+    .some((l) => (l || "").toLowerCase().startsWith("zh"));
+const pick = (zh, en) => (isZh() ? zh : en);
 
 app.registerExtension({
   name: "imagexr.vr-viewer",
@@ -37,7 +43,7 @@ app.registerExtension({
         "width:100%;min-height:140px;display:flex;align-items:center;justify-content:center;" +
         "border:1px dashed #5a6270;border-radius:4px;color:#8a93a3;font-size:12px;" +
         "font-family:monospace;text-align:center;padding:12px;box-sizing:border-box;";
-      placeholder.textContent = "Run the workflow to preview the stereo pair.";
+      placeholder.textContent = pick("请先运行工作流以预览立体图。", "Run the workflow to preview the stereo pair.");
 
       const info = document.createElement("div");
       info.style.cssText =
@@ -57,7 +63,7 @@ app.registerExtension({
         info.style.display = "block";
         fitNode();
       };
-      img.onerror = () => showPlaceholder("Run the workflow to preview the stereo pair.");
+      img.onerror = () => showPlaceholder(pick("请先运行工作流以预览立体图。", "Run the workflow to preview the stereo pair."));
 
       container.appendChild(img);
       container.appendChild(placeholder);
@@ -83,15 +89,15 @@ app.registerExtension({
           return;
         }
         if (!node.__leftUrl || !node.__rightUrl) {
-          alert("先运行一次工作流生成左右眼图像。");
+          alert(pick("先运行一次工作流生成左右眼图像。", "Run the workflow first to generate the left/right images."));
           return;
         }
         if (!window.isSecureContext) {
           alert(
-            "当前页面不是安全上下文，WebXR 不可用。\n\n" +
-            "1. 电脑上执行：adb reverse tcp:8188 tcp:8188\n" +
-            "2. 头显浏览器打开 ComfyUI：http://localhost:8188\n" +
-            "3. 再点「Web XR」按钮进入 Web XR"
+            pick(
+              "当前页面不是安全上下文，WebXR 不可用。\n1. 用 HTTPS 协议启动 ComfyUI\n2. 在头显浏览器中打开 ComfyUI 地址\n3. 再点「Web XR」按钮进入 Web XR",
+              "The current page is not a secure context, so WebXR is unavailable.\n1. Start ComfyUI over HTTPS\n2. Open the ComfyUI address in the headset browser\n3. Then click the 「Web XR」 button to enter Web XR"
+            )
           );
           return;
         }
@@ -103,7 +109,7 @@ app.registerExtension({
           });
         } catch (e) {
           console.error(e);
-          alert("进入 Web XR 失败：" + e.message);
+          alert(pick("进入 Web XR 失败：", "Failed to enter Web XR: ") + e.message);
         }
       });
       if (vrButton) vrButton.serialize = false;

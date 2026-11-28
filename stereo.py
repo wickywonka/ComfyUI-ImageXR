@@ -26,8 +26,8 @@ def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
 
 
 def _local_subject_stretch(d: torch.Tensor, low_thresh: float = 0.5,
-                         out_lo: float = 0.25, out_hi: float = 1.0,
-                         gain: float = 1.75) -> torch.Tensor:
+                         out_lo: float = 0.30, out_hi: float = 1.0,
+                         gain: float = 1.50) -> torch.Tensor:
     """主体局部拉伸：近区域（normalized d > low_thresh）的深度梯度铺满
     [out_lo, out_hi]，并叠加以中位数为中心的增益曲线
     t' = 0.5 + (t - 0.5) * gain，放大主体内部差距；背景保持原值。
@@ -52,8 +52,8 @@ def _local_subject_stretch(d: torch.Tensor, low_thresh: float = 0.5,
 
 
 def _frontal_bump(d: torch.Tensor, low_thresh: float = 0.5,
-                  amp: float = 0.55, cy_frac: float = 0.32,
-                  sigma_frac: float = 0.42, lo_ref: float = 0.25) -> torch.Tensor:
+                  amp: float = 0.35, cy_frac: float = 0.32,
+                  sigma_frac: float = 0.42, lo_ref: float = 0.30) -> torch.Tensor:
     """frontal 人像凸起先验：在主体区域按椭圆高斯分布叠加一个向近端的 bump，
     放大面部/胸口这一带的深度差（沿图像纵向居中 ~32% 处最高）。 bump 叠在内部
     扩展值上（d - lo_ref），让内部下限不变、中部幅度增强，而不是整体平移。
@@ -272,7 +272,7 @@ def synthesize_stereo(
 
     Normalized-disparity model:
       - depth -> robust percentile [0,1] (1=near, 0=far)
-      - subject-local stretch (interior gradient spreads over [0.25, 1.0],
+      - subject-local stretch (interior gradient spreads over [0.30, 1.0],
         plus a gain curve amplifying mid-range slope)
       - frontal-portrait elliptical bump (face/chest relief)
       - asymmetric RGB-guided bilateral refine (background-only smoothing)

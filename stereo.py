@@ -267,7 +267,7 @@ def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
     return (u.view(1, -1).float() + best_t).clamp(0, w - 1)
 
 
-def _edge_suppress(d: torch.Tensor, width: int = 5) -> torch.Tensor:
+def _edge_suppress(d: torch.Tensor, width: int = 13) -> torch.Tensor:
     """Smooth 0..1 ramp that is high along hard depth boundaries and ~0 in
     flat interiors. Applied to the parallax shift so the inverse gather never
     crosses a silhouette. Flat-interior parallax is kept; the edge band turns
@@ -276,7 +276,7 @@ def _edge_suppress(d: torch.Tensor, width: int = 5) -> torch.Tensor:
 
     Edge strength = |dx| + |dy| gradient of the depth map, normalized against
     its robust 90th percentile, then widened with a small Gaussian so the band
-    has a soft shoulder instead of a 1-px staircase.
+    has a soft shoulder instead of a 1-px staircase, wide enough to cover the disocclusion strip exposed next to the silhouette.
     """
     gx = (d[:, 1:] - d[:, :-1]).abs()
     gy = (d[1:, :] - d[:-1, :]).abs()
@@ -290,7 +290,7 @@ def _edge_suppress(d: torch.Tensor, width: int = 5) -> torch.Tensor:
         return torch.zeros_like(d)
     p90 = torch.quantile(nz, 0.90)
     w = _smoothstep(g / max(p90, 1e-6), 0.35, 0.85)
-    return _gaussian_blur(w, sigma=2.0, kernel_size=width)
+    return _gaussian_blur(w, sigma=4.0, kernel_size=width)
 
 
 def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,

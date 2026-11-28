@@ -1,5 +1,5 @@
 /**
- * ImageXR — 给 ImageXR_VR_Viewer 节点加立体图预览 + 「进入/退出 VR」按钮。
+ * ImageXR — 给 ImageXR_VR_Viewer 节点加立体图预览 + 「Web XR」按钮。
  * 头显浏览器直接打开 ComfyUI 页面（http://localhost:8188，adb reverse），
  * 点按钮在当前页内拉起 immersive-vr / immersive-ar 会话，XR 合成器接管整屏；
  * 退出后回到 ComfyUI 界面。透视（AR）开关在 VR 场景内切换（无退出/重进），不在节点上。
@@ -43,7 +43,7 @@ app.registerExtension({
         setValue: () => {},
       });
 
-      const vrButton = node.addWidget("button", "进入/退出 VR", null, async () => {
+      const vrButton = node.addWidget("button", "Web XR", null, async () => {
         if (isImageXRActive()) {
           closeActiveXR();
           return;
@@ -57,7 +57,7 @@ app.registerExtension({
             "当前页面不是安全上下文，WebXR 不可用。\n\n" +
             "1. 电脑上执行：adb reverse tcp:8188 tcp:8188\n" +
             "2. 头显浏览器打开 ComfyUI：http://localhost:8188\n" +
-            "3. 再点此按钮进入 VR"
+            "3. 再点「Web XR」按钮进入 Web XR"
           );
           return;
         }
@@ -69,7 +69,7 @@ app.registerExtension({
           });
         } catch (e) {
           console.error(e);
-          alert("进入 VR 失败：" + e.message);
+          alert("进入 Web XR 失败：" + e.message);
         }
       });
       if (vrButton) vrButton.serialize = false;

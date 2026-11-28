@@ -11,8 +11,8 @@ import folder_paths
 from comfy import model_management as mm
 from comfy.model_patcher import ModelPatcher
 
-from ..depth_pro_2 import PRESETS, DepthPro2
-from ..depth_pro_2.model import load_checkpoint
+from depth_pro_2 import PRESETS, DepthPro2
+from depth_pro_2.model import load_checkpoint
 from .base import DepthEstimator, DepthResult
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)

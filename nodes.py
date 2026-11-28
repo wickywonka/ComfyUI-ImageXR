@@ -442,7 +442,7 @@ class ImageXR_MonoToStereo(io.ComfyNode):
 
 class ImageXR_VR_Viewer(io.ComfyNode):
     """Required terminal/output node. Saves the stereo pair for the in-page
-    WebXR viewer and feeds the frontend preview + Enter/Exit VR button."""
+    WebXR viewer and feeds the frontend preview + Web XR button."""
 
     @classmethod
     def define_schema(cls):
@@ -455,7 +455,7 @@ class ImageXR_VR_Viewer(io.ComfyNode):
             description=(
                 "Required output node for ImageXR. Previews the left/right stereo "
                 "pair, saves it to output/imagexr/latest, and hosts the "
-                "'Enter/Exit VR' button that opens the pair in the headset browser."
+                "'Web XR' button that opens the pair in the headset browser."
             ),
             inputs=[
                 io.Image.Input("stereo", tooltip="Side-by-side stereo image from ImageXR Mono To Stereo."),

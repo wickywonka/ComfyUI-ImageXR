@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
 import re
@@ -20,7 +21,13 @@ _PXDEPTH_FILE_RE = re.compile(r"pxdepth-.*\.pt$")
 _ESTIMATORS: dict[str, "PXDepthEstimator"] = {}
 
 
+def _pxdepth_available() -> bool:
+    return importlib.util.find_spec("pxdepth") is not None
+
+
 def list_model_files() -> list[str]:
+    if not _pxdepth_available():
+        return []
     return [f for f in folder_paths.get_filename_list(DEPTH_FOLDER)
             if _PXDEPTH_FILE_RE.search(f)]
 

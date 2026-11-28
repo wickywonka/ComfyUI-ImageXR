@@ -1,29 +1,35 @@
 # 全部依赖均为选装，每个后端各自安装。
-# ｜ All dependencies are optional; install the ones you need.
+# All dependencies are optional; install the ones you need.
 # ComfyUI 环境自带的依赖不在本文件列出。
-# ｜ ComfyUI built-in dependencies are not listed here.
+# ComfyUI built-in dependencies are not listed here.
 # 未安装的后端在加载时按需抛出提示，对其他后端无影响。
-# ｜ A missing backend raises a targeted error at load time; other backends are unaffected.
+# A missing backend raises a targeted error at load time; other backends are unaffected.
 
 # --- Depth Pro 2（Apple ml-depth-pro-2）
 # --- Depth Pro 2 (Apple ml-depth-pro-2)
-#   timm>=1.0.27 ｜ DINOv3 骨干网络 / DINOv3 backbone
-#   huggingface_hub ｜ PyTorchModelHubMixin hub 接口兼容 / PyTorchModelHubMixin mixin (hub API)
+#   pip install --no-deps "git+https://github.com/apple-aiml-research/ml-depth-pro-2"
+#   timm>=1.0.27
+#   huggingface_hub
+#   pillow-heif
 
 # --- Depth Anything 3（DA3Mono-Large，ByteDance-Seed，Apache 2.0）
 # --- Depth Anything 3 (DA3Mono-Large, ByteDance-Seed, Apache 2.0)
 #   pip install --no-deps "git+https://github.com/ByteDance-Seed/depth-anything-3.git"
-#   runtime deps: omegaconf, addict, imageio, opencv-python ｜ 运行时依赖
+#   omegaconf
+#   addict
+#   imageio
+#   opencv-python
 
 # --- MoGe v1/v2/v3（Microsoft MoGe，MIT）
 # --- MoGe v1/v2/v3 (Microsoft MoGe, MIT)
 #   pip install --no-deps "git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37"
 #   pip install --no-deps "git+https://github.com/microsoft/MoGe.git"
-#   MoGe-3 额外｜MoGe-3 extra（sparse refinement，仅 v3｜v3 only）：
-#     pip install --no-deps "flex_gemm @ git+https://github.com/JeffreyXiang/FlexGEMM.git@b2fadb29d41846c7981ade6801ffc689fae119cf"
-#     + triton>=3.2
+#   pip install --no-deps "flex_gemm @ git+https://github.com/JeffreyXiang/FlexGEMM.git@b2fadb29d41846c7981ade6801ffc689fae119cf"
+#   triton>=3.2
 
-# --- PXDepth Large（yuanzhy29/PXDepth，仓库无 LICENSE，使用前自查）
-# --- PXDepth Large (yuanzhy29/PXDepth; no LICENSE in repo, check before use)
+# --- PXDepth（yuanzhy29/PXDepth；库本身无许可证，不随本项目分发 —— 需自行获授权安装）
+# --- PXDepth (yuanzhy29/PXDepth; library license-free — not shipped with this project, install only with authorization)
 #   pip install --no-deps "git+https://github.com/yuanzhy29/PXDepth.git"
 #   pip install --no-deps "git+https://github.com/EasternJournalist/utils3d.git@3fab839f0be9931dac7c8488eb0e1600c236e183"
+#   pxdepth
+#   utils3d

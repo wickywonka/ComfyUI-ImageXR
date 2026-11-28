@@ -1,74 +1,96 @@
 # ComfyUI-ImageXR
 
-本项目实现从单目图像到立体视觉的流程：基于深度估计模型得到度量深度，合成校正后的左右眼图像，并通过 WebXR 在头显中直接查看。整个流程运行于 ComfyUI 环境之中。
+This project implements a mono-to-stereo pipeline: it produces metric depth from a monocular image using a depth estimation model, synthesizes corrected left/right eye images, and lets you view the result directly in a headset via WebXR. The entire flow runs inside ComfyUI.
 
-## 节点
+## Nodes
 
-本自定义节点提供四个节点：
+This custom node pack provides four nodes:
 
-- **ImageXR Mono To Depth**：仅执行深度估计，输出 `depth` 与彩色预览图。只有这一步会调用深度模型。
-- **ImageXR Depth To Stereo**：仅执行视差合成，输出 `stereo`。修改 strength、subject_enhance 或 mask 时仅重跑此节点，不会再触发深度模型。
-- **ImageXR Mono To Stereo**：上述两步的合并版本，输出与拆分节点一致。建议使用拆分节点。
-- **ImageXR VR Viewer**：必需的输出节点。预览并排立体图，将左右眼图像保存至 `output/imagexr/latest/`，并提供「进入/退出 VR」按钮。
+- **ImageXR Mono To Depth**: runs depth estimation only and outputs `depth` and a colored preview. Only this step calls the depth model.
+- **ImageXR Depth To Stereo**: runs disparity synthesis only and outputs `stereo`. Changing strength, subject_enhance, or mask re-runs only this node — it never triggers the depth model again.
+- **ImageXR Mono To Stereo**: a merged version of the two steps above, with the same outputs as the split nodes. The split nodes are recommended.
+- **ImageXR VR Viewer**: the required output node. Previews the side-by-side stereo image, saves the left/right eye images to `output/imagexr/latest/`, and provides a "Web XR" button.
 
-## 图像与主体
+## Images and subject
 
-输入为单张图片（批量输入时取第一张）。
+Input is a single image (when batch input is provided, the first image is used).
 
-连接 mask（如 `LoadImageMask` 的 channel=A）后，主体拉伸、前额凸起与收敛平面估计均仅在主体区域内进行，背景保留其原始梯度，输出为 RGB。
-直接传入 RGBA 图像时，输出为 RGBA；在透视（AR）模式下主体可悬浮于真实环境。
-同时连接两者时，以 mask 为准，输出为 RGB。
+When a mask is connected (e.g. `LoadImageMask` with channel=A), subject stretching, forehead bump, and convergence-plane estimation are applied only within the subject region; the background keeps its original gradients, and the output is RGB.
+If an RGBA image is passed directly, the output is RGBA; the subject can float in front of the real environment in perspective (AR) mode.
+When both are connected, the mask takes priority, and the output is RGB.
 
-## 参数
+## Parameters
 
-- **model**：深度模型权重。节点仅列出 `models/depth/` 目录中实际存在的文件；不提供默认选项。
-- **strength**（默认 0.018）：前景弹出幅度，取值约为 0.007（弱）/ 0.010（中）/ 0.018（强）。
-- **subject_enhance**（默认开启）：主体增强，包含局部拉伸与前额凸起两个步骤。关闭后仅保留归一化、双边滤波与高斯平滑。
-- **pixels_mp**（默认 2.0，0 表示不缩放）：深度估计阶段的工作分辨率预算，单位为百万像素。图片缩放至该预算后用于测深度，立体渲染仍使用原始尺寸。
+- **model**: depth model weights. The node only lists files that actually exist in the `models/depth/` directory; no default option is provided.
+- **strength** (default 0.018): foreground pop-out magnitude, roughly 0.007 (weak) / 0.010 (medium) / 0.018 (strong).
+- **subject_enhance** (default on): subject enhancement, containing two steps — local stretching and forehead bump. When disabled, only normalization, bilateral filtering, and Gaussian smoothing are kept.
+- **pixels_mp** (default 2.0, 0 means no scaling): the working resolution budget (in megapixels) for the depth estimation stage. The image is scaled to this budget before depth estimation; stereo rendering still uses the original size.
 
-其余参数均由系统自动推导，不在节点中暴露：焦距由 FOV 模型估算（若该模型支持），屏幕平面收敛取主体中位数，最大深度取有限深度的 99% 分位。
+## Depth models
 
-## 深度模型
+Weights are placed in `ComfyUI/models/depth/`.
 
-权重统一放置在 `ComfyUI/models/depth/` 目录下，为标准 ComfyUI 模型文件夹。节点仅显示目录中实际存在的文件；缺失时节点会报 `FileNotFoundError` 并指明路径。
-
-| 模型 | 文件 | 大小 | 备注 |
+| Model | File | Size | Notes |
 |---|---|---|---|
-| Depth Pro 2 S | `depthpro2-s-*.pt` | 97 MB | 研究许可 |
-| Depth Pro 2 B | `depthpro2-b-*.pt` | 386 MB | 研究许可 |
-| Depth Pro 2 L | `depthpro2-l-*.pt` | 1.3 GB | 研究许可 |
-| Depth Pro 2 H+ | `depthpro2-h-*.pt` | 3.5 GB | 研究许可 |
-| Depth Pro 2 FOV | `depthpro2-fov-*.pt` | 94 MB | 焦距估计辅助，自动识别且不列入下拉 |
-| MoGe 3 vitl | `moge-3-vitl-*.pt` | 1.5 GB | 需 moge + flex_gemm |
-| MoGe 3 vitg | `moge-3-vitg-*.pt` | 5.0 GB | 需 moge + flex_gemm |
-| DA3Mono-Large | `da3mono-large-*.safetensors` | 1.3 GB | 需 depth-anything-3（无相机头，focal 不可用） |
-| PXDepth Large | `pxdepth-*.pt` | 2.7 GB | 需 pxdepth + utils3d（相对深度，focal 不可用） |
+| Depth Pro 2 S | `depthpro2-s-*.pt` | 97 MB | Research license |
+| Depth Pro 2 B | `depthpro2-b-*.pt` | 386 MB | Research license |
+| Depth Pro 2 L | `depthpro2-l-*.pt` | 1.3 GB | Research license |
+| Depth Pro 2 H+ | `depthpro2-h-*.pt` | 3.5 GB | Research license |
+| Depth Pro 2 FOV | `depthpro2-fov-*.pt` | 94 MB | Focal estimation aid; auto-detected and not listed in the dropdown |
+| MoGe 3 vitl | `moge-3-vitl-*.pt` | 1.5 GB | Requires moge + flex_gemm |
+| MoGe 3 vitg | `moge-3-vitg-*.pt` | 5.0 GB | Requires moge + flex_gemm |
+| DA3Mono-Large | `da3mono-large-*.safetensors` | 1.3 GB | Requires depth-anything-3 (no camera head, focal unavailable) |
+| PXDepth Large | `pxdepth-*.pt` | 2.7 GB | Requires pxdepth + utils3d (relative depth, focal unavailable; the library itself is unlicensed — see the note below) |
 
-## 依赖
+**Download links**
 
-不提供默认后端，每个后端按需安装，详见 `requirements.txt`（全部注释，请逐行手动执行）。ComfyUI 环境自带的依赖不在文件中列出。
+- Depth Pro 2 S: `https://ml-site.cdn-apple.com/models/depth-pro-2/depthpro2-s-bgcc6f8bg3.pt`
+- Depth Pro 2 B: `https://ml-site.cdn-apple.com/models/depth-pro-2/depthpro2-b-xb7m9egktw.pt`
+- Depth Pro 2 L: `https://ml-site.cdn-apple.com/models/depth-pro-2/depthpro2-l-tegstu7fim.pt`
+- Depth Pro 2 H+: `https://ml-site.cdn-apple.com/models/depth-pro-2/depthpro2-h-eivtm5w7m5.pt`
+- Depth Pro 2 FOV: `https://ml-site.cdn-apple.com/models/depth-pro-2/depthpro2-fov-ew55zg4kq7.pt`
+- MoGe 3 vitl: `https://huggingface.co/Ruicheng/moge-3-vitl`
+- MoGe 3 vitg: `https://huggingface.co/Ruicheng/moge-3-vitg`
+- DA3Mono-Large: `https://huggingface.co/depth-anything/DA3MONO-LARGE`
+- PXDepth Large: `https://huggingface.co/yuanzhy29/PXDepth`
 
-- **Depth Pro 2**：`timm>=1.0.27`、`huggingface_hub`
-- **DA3**：`depth-anything-3` + omegaconf、addict、imageio、opencv-python
-- **MoGe**：`moge` + `utils3d-moge`；MoGe-3 另需 `flex_gemm` + `triton>=3.2`
-- **PXDepth**：`pxdepth` + `utils3d`
+## Dependencies
 
-## VR 端
+No default backend is provided; each backend is installed on demand, as described in `requirements.txt` (all lines commented out — run them manually, one line at a time). Dependencies already bundled with the ComfyUI environment are not listed in the file.
 
-WebXR 需要安全上下文，请先执行：
+**The PXDepth library itself is not distributed with this project** (the repository provides no license): this project only ships its adapter. Users must obtain authorization on their own and install the PXDepth library, or use another depth model.
 
-```bat
-adb reverse tcp:8188 tcp:8188
-```
+- **Depth Pro 2**: install `depth_pro_2` via a dependency (`pip install --no-deps "git+https://github.com/apple-aiml-research/ml-depth-pro-2"`); also requires `timm>=1.0.27`, `huggingface_hub`, `pillow-heif`
+- **DA3**: `depth-anything-3` + omegaconf, addict, imageio, opencv-python
+- **MoGe**: `moge` + `utils3d-moge`; MoGe-3 additionally requires `flex_gemm` + `triton>=3.2`
+- **PXDepth**: this project only ships an adapter (`depth/pxdepth_adapter.py`, original code). The PXDepth library itself is unlicensed and is not distributed with this project; users must obtain authorization on their own and install it: `pxdepth` + `utils3d`
 
-随后在头显浏览器中打开 `http://localhost:8188`。
-运行工作流后，在 `ImageXR VR Viewer` 节点中点击「进入/退出 VR」。
-虚拟屏幕固定在头显前 1.5 m，高度按「人像等值」恒定 1.89 m，宽度随图像宽高比自动换算。
-透视（AR）模式在头显中通过屏幕下方的眼睛图标切换，偏好会被记住。
+## VR side
 
-常用控制：摇杆前后推近/拉远；抓握拖动屏幕；扳机拖动角点缩放；Meta 菜单键或右 B / 左 Y 键退出。
+This project currently supports and is tested only on **Quest 3**; compatibility with other devices has not been verified.
 
-## 许可
+Start ComfyUI over HTTPS, then open the ComfyUI address in the Quest 3 browser.
+WebXR requires a secure context and is only available over HTTPS pages.
 
-`depth_pro_2/` 是 Apple ml-depth-pro-2 的裁剪 vendored 副本，许可证见其 `LICENSE` 与 `LICENSE_MODEL`（研究许可）。
-MoGe 为 MIT 许可，DA3 为 Apache 2.0 许可，PXDepth 仓库未提供许可证，使用前请自行确认。
+After running the workflow, click "Web XR" in the `ImageXR VR Viewer` node.
+In perspective (AR) mode, toggle in the headset via the eye icon at the bottom of the screen; the preference is remembered.
+
+Common controls: push the stick forward/back to zoom in/out; pinch-drag the screen; trigger-drag the corner points to scale; right B / left Y to exit.
+
+## Inspiration and references
+
+- [ComfyUI-SHARP-Gaussian-Stereo](https://github.com/Well-Made/ComfyUI-SHARP-Gaussian-Stereo) (Well-Made): the inspiration and the design reference for this project's nodes.
+- [moonlight-android-xr](https://github.com/Gilleece/moonlight-android-xr) (Gilleece): a GameStream client for OpenXR headsets that renders per-eye disparity from depth maps; the reference for this project's disparity synthesis algorithm.
+
+## License
+
+This project and its dependencies each follow their own licenses; please verify them individually when distributing or re-using.
+
+- **depth_pro_2** (Apple ml-depth-pro-2, installed via dependency in site-packages): the license for the software code and the model weights ships with the package — `LICENSE` (Apple license, software code) and `LICENSE_MODEL` (research license, model weights) are both in `depth_pro_2-0.1.dist-info/licenses/` under site-packages; the weights themselves (`models/depth/*.pt`) are under the research license — non-commercial scientific research only, not for commercial products or services, and must retain the license text and copyright notice.
+- **MoGe** (Microsoft, MIT): `microsoft/MoGe` and `EasternJournalist/utils3d-moge`, both MIT licensed. MoGe-3 additionally requires `flex_gemm` (`JeffreyXiang/FlexGEMM`, MIT licensed) and triton>=3.2.
+- **Depth Anything 3** (ByteDance-Seed, Apache 2.0): `depth-anything-3` is under the Apache License 2.0 and must retain the NOTICE.
+- **PXDepth** (yuanzhy29/PXDepth): the library repository itself provides no license; this project does **not** ship the PXDepth library or PXDepth model weights (`models/depth/*.pt`) with distribution. You **must not** use or redistribute the PXDepth library or weights without the author's authorization.
+
+`depth/pxdepth_adapter.py` is adapter code written by this project's author for PXDepth (original copyright, distributable) and contains no code from the PXDepth repository; at runtime it calls the PXDepth library via `from pxdepth import PXDepth`. Users must obtain authorization for PXDepth on their own and install the library. If authorization is not obtained, stop using PXDepth-related features.
+- **web/vendor/three.module.js** (three.js r170, MIT): a local vendor copy, following the Three.js MIT license.
+- The original code and this README of this project are under the MIT License (see `LICENSE`). This applies only to the project's own original code — it does not cover third-party dependencies, model weights, or third-party vendor files.

@@ -1,5 +1,7 @@
 # ComfyUI-ImageXR
 
+**[中文](README_CN.md)** | [English](README.md)
+
 本项目实现从单目图像到立体视觉的流程：基于深度估计模型得到度量深度，合成校正后的左右眼图像，并通过 WebXR 在头显中直接查看。整个流程运行于 ComfyUI 环境之中。
 
 ## 节点

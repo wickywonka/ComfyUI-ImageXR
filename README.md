@@ -1,5 +1,7 @@
 # ComfyUI-ImageXR
 
+**[English](README.md)** | [中文](README_CN.md)
+
 This project implements a mono-to-stereo pipeline: it produces metric depth from a monocular image using a depth estimation model, synthesizes corrected left/right eye images, and lets you view the result directly in a headset via WebXR. The entire flow runs inside ComfyUI.
 
 ## Nodes

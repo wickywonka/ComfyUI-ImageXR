@@ -5,6 +5,11 @@ import torch.nn.functional as F
 
 MIN_DEPTH_M = 0.02
 
+# 整体推深：在 bilateral 前把所有归一化深度值平移 -DEPTH_PUSH_BACK。
+# 屏幕平面不动（convergence 不变），形状中的相对距离（nearest↔farthest）保持不变，
+# 整体内容向里推——让整张图像贴近屏幕平面后方。隐藏的固定值，不暴露为节点输入。
+DEPTH_PUSH_BACK = 0.15
+
 
 def _smoothstep(x: torch.Tensor, e0: float, e1: float) -> torch.Tensor:
     t = ((x - e0) / max(e1 - e0, 1e-8)).clamp(0.0, 1.0)
@@ -336,6 +341,7 @@ def synthesize_stereo(
     if subject_enhance:
         d = _local_subject_stretch(d, fg=fg)
         d = _frontal_bump(d, fg=fg)
+    d = d - DEPTH_PUSH_BACK
     d = _asym_bilateral(d, image)
     d = _gaussian_blur(d)
     edgeW = _edge_fade(image.shape[-1], device)

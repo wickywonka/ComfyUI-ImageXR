@@ -1,113 +1,111 @@
 {
-  "nodeDefs": {
-    "ImageXR_MonoToDepth": {
-      "display_name": "ImageXR 单目转深度",
-      "description": "从单张图片估计度量深度（Depth Pro 2 / MoGe / DA3 / PXDepth）。深度输出连接 ImageXR Depth To Stereo 做立体合成——模型只在此节点调用，下游调整视差参数不会重新运行它。",
-      "inputs": {
-        "image": {
-          "name": "图像",
-          "tooltip": "源图像；批量时取第一张。仅使用 RGB 内容。"
-        },
-        "model": {
-          "name": "模型",
-          "tooltip": "models/depth 目录下的深度模型权重文件（Depth Pro 2 / MoGe / DA3 / PXDepth）。仅列出实际存在的文件；把新 .pt 文件放入该目录并重启 ComfyUI。"
-        },
-        "pixels_mp": {
-          "name": "像素预算",
-          "tooltip": "深度估计阶段的工作分辨率预算，单位百万像素（如 1.5 = 1.5 MP）。图像缩放至该预算后用于测深度，立体渲染仍使用原始尺寸。0 = 不缩放（原生分辨率）。"
-        }
+  "ImageXR_MonoToDepth": {
+    "display_name": "ImageXR 单目转深度",
+    "description": "从单张图片估计度量深度（Depth Pro 2 / MoGe / DA3 / PXDepth）。深度输出连接 ImageXR Depth To Stereo 做立体合成——模型只在此节点调用，下游调整视差参数不会重新运行它。",
+    "inputs": {
+      "image": {
+        "name": "图像",
+        "tooltip": "源图像；批量时取第一张。仅使用 RGB 内容。"
       },
-      "outputs": {
-        "0": {
-          "name": "深度",
-          "tooltip": "度量深度数据（H, W）float32，无效像素为 inf。连接 ImageXR Depth To Stereo。"
-        },
-        "1": {
-          "name": "深度预览",
-          "tooltip": "彩色预览：热色 = 近，冷色 = 远，黑色 = 无效。"
-        }
+      "model": {
+        "name": "模型",
+        "tooltip": "models/depth 目录下的深度模型权重文件（Depth Pro 2 / MoGe / DA3 / PXDepth）。仅列出实际存在的文件；把新 .pt 文件放入该目录并重启 ComfyUI。"
+      },
+      "pixels_mp": {
+        "name": "像素预算",
+        "tooltip": "深度估计阶段的工作分辨率预算，单位百万像素（如 1.5 = 1.5 MP）。图像缩放至该预算后用于测深度，立体渲染仍使用原始尺寸。0 = 不缩放（原生分辨率）。"
       }
     },
-    "ImageXR_DepthToStereo": {
-      "display_name": "ImageXR 深度转立体",
-      "description": "从 ImageXR Mono To Depth 估计的度量深度图合成校正后的左右眼图像。修改 strength / subject_enhance / mask 不会重新运行深度模型。stereo 输出连接 ImageXR VR Viewer（必需的输出节点）预览并进入头显 WebXR。传入 RGBA 图像保留透明度（透视模式下主体悬浮）；或传入主体掩码保留背景、让人物更立体。",
-      "inputs": {
-        "image": {
-          "name": "图像",
-          "tooltip": "源图像；批量时取第一张。RGBA 图像保留透明度；否则请传入主体 mask。"
-        },
-        "depth": {
-          "name": "深度",
-          "tooltip": "来自 ImageXR Mono To Depth 的度量深度数据。"
-        },
-        "strength": {
-          "name": "强度",
-          "tooltip": "最大视差，以图像宽度的比例表示。0.007 弱 / 0.010 中 / 0.018 强。"
-        },
-        "subject_enhance": {
-          "name": "主体增强",
-          "tooltip": "主体增强：主体局部拉伸（近区域深度梯度铺满 + 增益曲线）与 frontal 前额凸起（椭圆高斯 bump）。关闭后跳过这两个步骤。"
-        },
-        "mask": {
-          "name": "掩码",
-          "tooltip": "主体区域掩码（白色 = 主体）。提供后主体拉伸/前额凸起/收敛平面估计都只在主体区域内进行，让人物更立体；主体增强关闭时 mask 只影响收敛平面估计；输出保持 RGB，背景保留。需要透明背景时直接传入 RGBA 图像。"
-        }
+    "outputs": {
+      "0": {
+        "name": "深度",
+        "tooltip": "度量深度数据（H, W）float32，无效像素为 inf。连接 ImageXR Depth To Stereo。"
       },
-      "outputs": {
-        "0": {
-          "name": "立体图",
-          "tooltip": "左右并排的立体图。连接 ImageXR VR Viewer。"
-        }
+      "1": {
+        "name": "深度预览",
+        "tooltip": "彩色预览：热色 = 近，冷色 = 远，黑色 = 无效。"
+      }
+    }
+  },
+  "ImageXR_DepthToStereo": {
+    "display_name": "ImageXR 深度转立体",
+    "description": "从 ImageXR Mono To Depth 估计的度量深度图合成校正后的左右眼图像。修改 strength / subject_enhance / mask 不会重新运行深度模型。stereo 输出连接 ImageXR VR Viewer（必需的输出节点）预览并进入头显 WebXR。传入 RGBA 图像保留透明度（透视模式下主体悬浮）；或传入主体掩码保留背景、让人物更立体。",
+    "inputs": {
+      "image": {
+        "name": "图像",
+        "tooltip": "源图像；批量时取第一张。RGBA 图像保留透明度；否则请传入主体 mask。"
+      },
+      "depth": {
+        "name": "深度",
+        "tooltip": "来自 ImageXR Mono To Depth 的度量深度数据。"
+      },
+      "strength": {
+        "name": "强度",
+        "tooltip": "最大视差，以图像宽度的比例表示。0.007 弱 / 0.010 中 / 0.018 强。"
+      },
+      "subject_enhance": {
+        "name": "主体增强",
+        "tooltip": "主体增强：主体局部拉伸（近区域深度梯度铺满 + 增益曲线）与 frontal 前额凸起（椭圆高斯 bump）。关闭后跳过这两个步骤。"
+      },
+      "mask": {
+        "name": "掩码",
+        "tooltip": "主体区域掩码（白色 = 主体）。提供后主体拉伸/前额凸起/收敛平面估计都只在主体区域内进行，让人物更立体；主体增强关闭时 mask 只影响收敛平面估计；输出保持 RGB，背景保留。需要透明背景时直接传入 RGBA 图像。"
       }
     },
-    "ImageXR_MonoToStereo": {
-      "display_name": "ImageXR 单目转立体",
-      "description": "从单张图片估计度量深度并合成校正后的左右眼立体图（输出为左右并排图像）。stereo 输出连接 ImageXR VR Viewer（必需的输出节点）预览并进入头显 WebXR。传入 RGBA 图像保留透明度（透视模式下主体悬浮）；或传入主体掩码保留背景、让人物更立体。想要更便宜的迭代，请使用 ImageXR Mono To Depth + ImageXR Depth To Stereo。",
-      "inputs": {
-        "image": {
-          "name": "图像",
-          "tooltip": "源图像；批量时取第一张。RGBA 图像保留透明度；否则请传入主体 mask。"
-        },
-        "model": {
-          "name": "模型",
-          "tooltip": "models/depth 目录下的深度模型权重文件（Depth Pro 2 / MoGe / DA3 / PXDepth）。仅列出实际存在的文件；把新 .pt 文件放入该目录并重启 ComfyUI。"
-        },
-        "strength": {
-          "name": "强度",
-          "tooltip": "最大视差，以图像宽度的比例表示。0.007 弱 / 0.010 中 / 0.018 强。"
-        },
-        "subject_enhance": {
-          "name": "主体增强",
-          "tooltip": "主体增强：主体局部拉伸（近区域深度梯度铺满 + 增益曲线）与 frontal 前额凸起（椭圆高斯 bump）。关闭后跳过这两个步骤。"
-        },
-        "pixels_mp": {
-          "name": "像素预算",
-          "tooltip": "深度估计阶段的工作分辨率预算，单位百万像素（如 1.5 = 1.5 MP）。图像缩放至该预算后用于测深度，立体渲染仍使用原始尺寸。0 = 不缩放（原生分辨率）。"
-        },
-        "mask": {
-          "name": "掩码",
-          "tooltip": "主体区域掩码（白色 = 主体）。提供后主体拉伸/前额凸起/收敛平面估计都只在主体区域内进行，让人物更立体；主体增强关闭时 mask 只影响收敛平面估计；输出保持 RGB，背景保留。需要透明背景时直接传入 RGBA 图像。"
-        }
+    "outputs": {
+      "0": {
+        "name": "立体图",
+        "tooltip": "左右并排的立体图。连接 ImageXR VR Viewer。"
+      }
+    }
+  },
+  "ImageXR_MonoToStereo": {
+    "display_name": "ImageXR 单目转立体",
+    "description": "从单张图片估计度量深度并合成校正后的左右眼立体图（输出为左右并排图像）。stereo 输出连接 ImageXR VR Viewer（必需的输出节点）预览并进入头显 WebXR。传入 RGBA 图像保留透明度（透视模式下主体悬浮）；或传入主体掩码保留背景、让人物更立体。想要更便宜的迭代，请使用 ImageXR Mono To Depth + ImageXR Depth To Stereo。",
+    "inputs": {
+      "image": {
+        "name": "图像",
+        "tooltip": "源图像；批量时取第一张。RGBA 图像保留透明度；否则请传入主体 mask。"
       },
-      "outputs": {
-        "0": {
-          "name": "立体图",
-          "tooltip": "左右并排的立体图。连接 ImageXR VR Viewer。"
-        },
-        "1": {
-          "name": "深度预览",
-          "tooltip": "可选的彩色深度预览：热色 = 近，冷色 = 远，黑色 = 无效。"
-        }
+      "model": {
+        "name": "模型",
+        "tooltip": "models/depth 目录下的深度模型权重文件（Depth Pro 2 / MoGe / DA3 / PXDepth）。仅列出实际存在的文件；把新 .pt 文件放入该目录并重启 ComfyUI。"
+      },
+      "strength": {
+        "name": "强度",
+        "tooltip": "最大视差，以图像宽度的比例表示。0.007 弱 / 0.010 中 / 0.018 强。"
+      },
+      "subject_enhance": {
+        "name": "主体增强",
+        "tooltip": "主体增强：主体局部拉伸（近区域深度梯度铺满 + 增益曲线）与 frontal 前额凸起（椭圆高斯 bump）。关闭后跳过这两个步骤。"
+      },
+      "pixels_mp": {
+        "name": "像素预算",
+        "tooltip": "深度估计阶段的工作分辨率预算，单位百万像素（如 1.5 = 1.5 MP）。图像缩放至该预算后用于测深度，立体渲染仍使用原始尺寸。0 = 不缩放（原生分辨率）。"
+      },
+      "mask": {
+        "name": "掩码",
+        "tooltip": "主体区域掩码（白色 = 主体）。提供后主体拉伸/前额凸起/收敛平面估计都只在主体区域内进行，让人物更立体；主体增强关闭时 mask 只影响收敛平面估计；输出保持 RGB，背景保留。需要透明背景时直接传入 RGBA 图像。"
       }
     },
-    "ImageXR_VR_Viewer": {
-      "display_name": "ImageXR VR 查看器",
-      "description": "ImageXR 的必需输出节点。预览左右眼立体图，保存至 output/imagexr/latest，并提供打开该配对图的头显浏览器「Web XR」按钮。",
-      "inputs": {
-        "stereo": {
-          "name": "立体图",
-          "tooltip": "来自 ImageXR Mono To Stereo 的左右并排立体图像。"
-        }
+    "outputs": {
+      "0": {
+        "name": "立体图",
+        "tooltip": "左右并排的立体图。连接 ImageXR VR Viewer。"
+      },
+      "1": {
+        "name": "深度预览",
+        "tooltip": "可选的彩色深度预览：热色 = 近，冷色 = 远，黑色 = 无效。"
+      }
+    }
+  },
+  "ImageXR_VR_Viewer": {
+    "display_name": "ImageXR VR 查看器",
+    "description": "ImageXR 的必需输出节点。预览左右眼立体图，保存至 output/imagexr/latest，并提供打开该配对图的头显浏览器「Web XR」按钮。",
+    "inputs": {
+      "stereo": {
+        "name": "立体图",
+        "tooltip": "来自 ImageXR Mono To Stereo 的左右并排立体图像。"
       }
     }
   }

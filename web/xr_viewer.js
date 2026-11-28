@@ -21,8 +21,9 @@
  *   让图片内容融入环境而非矩形卡片；淡出宽度为世界空间常量，不随缩放变化。
  * - 每个手柄一条激光射线延伸到按钮墙面，端点带圆点光标；射线打中任一按钮
  *   时光标与射线变红。注视点按（gaze）模式只显示中心圆点。
- * - 屏幕下方两个按钮：绿「切换透视」、红「退出 VR」。手柄扳机或注视点按
+ * - 屏幕下方两个按钮：白色 PNG 图标（左：眼睛 = 切换透视；右：叉 = 退出 VR）。手柄扳机或注视点按
  *   （select）射线打中即触发；头显 Meta 菜单键同样可以直接结束会话。
+ *   按钮平时压暗（40% 透明度），射线指上去时平滑淡入全亮；每个按钮下有圆形毛玻璃底板。
  * - 左摇杆（xr-standard axes[3] = thumbstick Y，前推为负）前后推屏幕：双手柄取和，屏幕朝头部前移/后退，
  *   距离钳制在 [0.5, 8.0] 米（相对 1.5m 的固定默认距离），按钮/光标同步跟随。
  * - 抓握键（xr-standard buttons[1]，squeeze）按住时：射线与屏幕墙面的交点作为抓点，
@@ -45,7 +46,7 @@ let preferredPassthrough = false;   // 记住用户上次的透视偏好，节�
 // 换算表（屏幕高 1.89m）：2:3≈1.26m、3:2≈2.83m、3:4≈1.42m、4:3≈2.52m、9:16≈1.06m、
 // 16:9≈3.36m、1:1≈1.89m、21:9≈4.41m、9:21≈0.81m。
 const FRAME_H_M = 1.89;
-const BTN = { w: 0.36, h: 0.12, gap: 0.18, pairGap: 0.06 };
+const BTN = { w: 0.16, h: 0.16, gap: 0.18, pairGap: 0.06 };
 const MOVE_MIN_M = 0.5, MOVE_MAX_M = 8.0, MOVE_SPEED = 1.6, MOVE_DEADZONE = 0.12;
 const DRAG_LIMIT_X = 1.2, DRAG_LIMIT_Y = 0.9;
 const CORNERS = [
@@ -89,6 +90,12 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
   preferredPassthrough = !!passthrough;
 
   const [texL, texR] = await Promise.all([loadTexture(left), loadTexture(right)]);
+  const btnIconUrl = (name) => new URL(`icons/${name}`, import.meta.url).href;
+  const [eyeTex, closeTex, discTex] = await Promise.all([
+    loadTexture(btnIconUrl("eye.png")),
+    loadTexture(btnIconUrl("close.png")),
+    loadTexture(btnIconUrl("disc.png")),
+  ]);
   const aspect = texL.image.width / texL.image.height;
   const screenH = FRAME_H_M;
   const screenW = screenH * aspect;
@@ -212,26 +219,39 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
     return { mesh, dirX: c.dirX, dirY: c.dirY };
   });
 
-  // 屏幕下方两个按钮：切换透视（左，绿）+ 退出 VR（右，红）。
+  // 屏幕下方两个按钮：切换透视（左，眼睛图标）+ 退出 VR（右，叉图标）。
   // 按钮保持原始大小/位置（不随图片缩放）。
   const btnY = -screenH / 2 - BTN.gap - BTN.h / 2;
   // 图片底边不得压住按钮：scale < 1 + 2*(gap - 安全边距)/screenH
   const maxScale = 1 + 2 * (BTN.gap - 0.02) / screenH;
   const exitX = BTN.w / 2 + BTN.pairGap / 2;
   const toggleX = -exitX;
-  const exitMat = new THREE.MeshBasicMaterial({ map: makeButtonTexture("退出 VR", "rgba(160,30,30,0.92)") });
-  const exit = new THREE.Mesh(new THREE.PlaneGeometry(BTN.w, BTN.h), exitMat);
-  exit.position.set(exitX, btnY, 0);
-  screenGroup.add(exit);
 
-  const toggleMat = new THREE.MeshBasicMaterial({
-    map: makeButtonTexture(
-      !arSupported ? "透视不可用" : (passthrough ? "退出透视" : "进入透视"),
-      !arSupported ? "rgba(90,90,90,0.92)" : "rgba(30,120,60,0.92)"),
-  });
-  const toggle = new THREE.Mesh(new THREE.PlaneGeometry(BTN.w, BTN.h), toggleMat);
-  toggle.position.set(toggleX, btnY, 0);
-  screenGroup.add(toggle);
+  // 圆形毛玻璃底板：半透明白色渐变盘片，柔化边缘；图标放在盘片稍前
+  const discGeo = new THREE.PlaneGeometry(BTN.w * 1.45, BTN.h * 1.45);
+  const makeDisc = (x) => {
+    const discMat = new THREE.MeshBasicMaterial({ map: discTex, transparent: true, opacity: 0.4, depthWrite: false });
+    const disc = new THREE.Mesh(discGeo, discMat);
+    disc.position.set(x, btnY, -0.004);
+    disc.renderOrder = 10;
+    screenGroup.add(disc);
+    return discMat;
+  };
+  const makeIcon = (tex, x) => {
+    const iconMat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.4, depthWrite: false });
+    const icon = new THREE.Mesh(new THREE.PlaneGeometry(BTN.w, BTN.h), iconMat);
+    icon.position.set(x, btnY, 0);
+    icon.renderOrder = 11;
+    screenGroup.add(icon);
+    return iconMat;
+  };
+
+  const exitDiscMat = makeDisc(exitX);
+  const exitMat = makeIcon(closeTex, exitX);
+  const toggleDiscMat = makeDisc(toggleX);
+  const toggleMat = makeIcon(eyeTex, toggleX);
+  if (!arSupported) toggleMat.color.setHex(0x666666);
+
 
   // 控制器射线 + 墙面光标
   const rayGeo = new THREE.BufferGeometry().setFromPoints([
@@ -303,12 +323,6 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
     applyFade();
     applyBackdrop(state.passthrough);
     renderer.setClearColor(0x000000, state.passthrough ? 0 : 1);
-    const oldMap = toggleMat.map;
-    toggleMat.map = makeButtonTexture(
-      state.passthrough ? "退出透视" : "进入透视",
-      "rgba(30,120,60,0.92)");
-    toggleMat.needsUpdate = true;
-    if (oldMap) oldMap.dispose();
     if (state.passthrough) {
       const blend2 = session.environmentBlendMode;
       console.log(`[ImageXR] 透视开启 environmentBlendMode=${blend2}`);
@@ -440,6 +454,8 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
 
     let squeezeActive = false;
     let triggerActive = false;
+    let toggleHover = false;
+    let exitHover = false;
 
     for (let i = 0; i < controllers.length; i++) {
       const { controller, ray, cursor } = controllers[i];
@@ -515,6 +531,8 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
                         Math.abs(hitPoint.y - (dragY + gy + btnY)) < BTN.h / 2 * 1.6;
       const hitExit = !!hitPoint && Math.abs(hitPoint.x - (dragX + gx + exitX)) < BTN.w / 2 * 1.25 &&
                       Math.abs(hitPoint.y - (dragY + gy + btnY)) < BTN.h / 2 * 1.6;
+      toggleHover = toggleHover || hitToggle;
+      exitHover = exitHover || hitExit;
       if (hitPoint === null) {
         ray.visible = false;
         cursor.visible = false;
@@ -547,6 +565,18 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
           return;
         }
       }
+    }
+
+    // 按钮亮度：指针悬停高亮，否则压暗
+    const btnTargets = [
+      [toggleMat, toggleDiscMat, toggleHover],
+      [exitMat, exitDiscMat, exitHover],
+    ];
+    for (const [iconMat, discMat, hover] of btnTargets) {
+      const target = hover ? 1.0 : 0.4;
+      const k = Math.min(1, dt * 12);
+      iconMat.opacity += (target - iconMat.opacity) * k;
+      discMat.opacity += (target * 0.85 - discMat.opacity) * k;   // 盘片略弱于图标
     }
 
     if (!squeezeActive) {
@@ -613,34 +643,6 @@ function makeCornerHandleTexture() {
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
   return t;
-}
-
-function makeButtonTexture(label, fillStyle) {
-  const c = document.createElement("canvas");
-  c.width = 512;
-  c.height = 176;
-  const ctx = c.getContext("2d");
-  ctx.fillStyle = fillStyle;
-  roundRect(ctx, 4, 4, c.width - 8, c.height - 8, 28);
-  ctx.fill();
-  ctx.fillStyle = "#fff";
-  ctx.font = "bold 72px sans-serif";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText(label, c.width / 2, c.height / 2);
-  const t = new THREE.CanvasTexture(c);
-  t.colorSpace = THREE.SRGBColorSpace;
-  return t;
-}
-
-function roundRect(ctx, x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
 }
 
 function cleanup(state) {

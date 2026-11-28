@@ -1,9 +1,10 @@
 """ComfyUI-ImageXR — monocular image to WebXR stereo.
 
 ImageXR_MonoToStereo estimates metric depth (Depth Pro 2 first; the depth backend
-is behind a small generic interface) and synthesizes a rectified left/right pair.
-ImageXR_VR_Viewer is the required output node: it previews the pair, saves it for
-the in-page WebXR viewer, and hosts the 'Enter/Exit VR' button.
+is behind a small generic interface) and synthesizes a rectified left/right pair,
+returned as a side-by-side stereo image. ImageXR_VR_Viewer is the required output
+node: it previews the pair, saves it for the in-page WebXR viewer, and hosts the
+'Enter/Exit VR' button.
 """
 
 import os

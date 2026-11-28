@@ -59,9 +59,9 @@ class ImageXR_MonoToStereo(io.ComfyNode):
             search_aliases=["stereo", "webxr", "vr", "depth", "3d photo", "mono to stereo"],
             description=(
                 "Estimates metric depth from a single image and synthesizes a "
-                "rectified left/right stereo pair. Connect left/right to the "
-                "ImageXR VR Viewer (the required output node) to preview and "
-                "enter WebXR on the headset."
+                "rectified left/right stereo pair (returned as a side-by-side "
+                "image). Connect stereo to the ImageXR VR Viewer (the required "
+                "output node) to preview and enter WebXR on the headset."
             ),
             inputs=[
                 io.Image.Input("image", tooltip="Source image; the first one of the batch is used."),
@@ -73,11 +73,9 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                 ),
             ],
             outputs=[
-                io.Image.Output("left", tooltip="Left eye view. Connect to ImageXR VR Viewer."),
-                io.Image.Output("right", tooltip="Right eye view. Connect to ImageXR VR Viewer."),
                 io.Image.Output(
                     "stereo",
-                    tooltip="Optional. Side-by-side pair for a flat monitor (cardboard layout).",
+                    tooltip="Side-by-side left/right pair. Connect to ImageXR VR Viewer.",
                 ),
                 io.Image.Output(
                     "depth",
@@ -117,7 +115,7 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         focal_txt = f"f={focal:.0f}px" if focal else "f=—"
         status = f"{model} · {w}x{h} · {focal_txt} · strength {strength:.3f} · conv {convergence:.2f}(auto) · far {max_depth_m:.1f}m(auto)"
         return io.NodeOutput(
-            _img(left), _img(right), _img(stereo), _img(depth_img),
+            _img(stereo), _img(depth_img),
             ui=ui.PreviewText(status),
         )
 
@@ -140,24 +138,24 @@ class ImageXR_VR_Viewer(io.ComfyNode):
                 "'Enter/Exit VR' button that opens the pair in the headset browser."
             ),
             inputs=[
-                io.Image.Input("left", tooltip="Left eye image from ImageXR Mono To Stereo."),
-                io.Image.Input("right", tooltip="Right eye image from ImageXR Mono To Stereo."),
+                io.Image.Input("stereo", tooltip="Side-by-side stereo image from ImageXR Mono To Stereo."),
             ],
             outputs=[],
         )
 
     @classmethod
-    def execute(cls, left, right) -> io.NodeOutput:
-        lb = left[:1][0].permute(2, 0, 1).float()   # (3, H, W)
-        rb = right[:1][0].permute(2, 0, 1).float()
-        h, w = lb.shape[1], lb.shape[2]
-        stereo = torch.cat([lb, rb], dim=2)
+    def execute(cls, stereo) -> io.NodeOutput:
+        st = stereo[:1][0].permute(2, 0, 1).float()  # (3, H, 2W)
+        h, w2 = st.shape[1], st.shape[2]
+        w = w2 // 2
+        lb = st[:, :, :w]
+        rb = st[:, :, w:w + w]
 
         out_dir = os.path.join(folder_paths.get_output_directory(), LATEST_DIR)
         os.makedirs(out_dir, exist_ok=True)
         left_file = _save_png(lb, os.path.join(out_dir, "left.png"))
         right_file = _save_png(rb, os.path.join(out_dir, "right.png"))
-        stereo_file = _save_png(stereo, os.path.join(out_dir, "stereo.png"))
+        stereo_file = _save_png(st, os.path.join(out_dir, "stereo.png"))
 
         status = f"{w}x{h} · VR pair in output/{LATEST_DIR}"
         return io.NodeOutput(ui={

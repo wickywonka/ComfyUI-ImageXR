@@ -3,8 +3,8 @@
 单目图像 → 立体视觉（WebXR）。
 
 - `ImageXR_MonoToStereo` 节点：跑单目深度（对接 Apple **Depth Pro 2**，s/b/l/h，微软 **MoGe** v3 vitl/vitg，**Depth Anything 3** mono-large），
-  由 metric depth 合成校正后的左右眼图像。主输出 `left` / `right` 接给
-  Viewer 节点；`stereo`（并排）/ `depth` 为可选输出，按需连接。
+  由 metric depth 合成校正后的左右眼图像，主输出为 `stereo`（并排左右图），接给
+  Viewer 节点；`depth` 为可选输出，按需连接。
 
 ## 节点参数
 

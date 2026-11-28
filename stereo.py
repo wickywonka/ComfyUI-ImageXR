@@ -289,6 +289,7 @@ def synthesize_stereo(
     convergence: float | None = None,
     max_depth_m: float | None = None,
     fg: torch.Tensor | None = None,
+    subject_enhance: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Warp one view into rectified left/right images from metric depth.
 
@@ -297,6 +298,7 @@ def synthesize_stereo(
       - subject-local stretch (interior gradient spreads over [0.35, 1.0],
         plus a gain curve amplifying mid-range slope)
       - frontal-portrait elliptical bump (face/chest relief)
+      (the two subject-enhancement steps, skipped when subject_enhance=False)
       - asymmetric RGB-guided bilateral refine (background-only smoothing)
       - 5x5 Gaussian smoothing over the bilateral depth (σ=2 texels,
         standalone pass — removes silhouette comb teeth)
@@ -316,6 +318,8 @@ def synthesize_stereo(
         fg: optional foreground mask (H, W), bool/float; the subject region for
             depth normalization, subject stretch, frontal bump and convergence
             estimation. None = whole image.
+        subject_enhance: apply the subject-enhancement stage (local subject
+            stretch + frontal-portrait bump). False skips both steps.
     """
     if max_depth_m is None:
         max_depth_m = auto_max_depth_m(depth)
@@ -329,8 +333,9 @@ def synthesize_stereo(
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
 
     d = _percentile_depth(z)
-    d = _local_subject_stretch(d, fg=fg)
-    d = _frontal_bump(d, fg=fg)
+    if subject_enhance:
+        d = _local_subject_stretch(d, fg=fg)
+        d = _frontal_bump(d, fg=fg)
     d = _asym_bilateral(d, image)
     d = _gaussian_blur(d)
     edgeW = _edge_fade(image.shape[-1], device)

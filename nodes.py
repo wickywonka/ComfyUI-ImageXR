@@ -91,6 +91,11 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                     tooltip="Max disparity as a fraction of image width. "
                             "0.007 weak / 0.010 mid / 0.018 strong.",
                 ),
+                io.Boolean.Input(
+                    "subject_enhance", default=True,
+                    tooltip="主体增强：主体局部拉伸（近区域深度梯度铺满 + 增益曲线）与 "
+                            "frontal 前额凸起（椭圆高斯 bump）。关闭后跳过这两个步骤。",
+                ),
                 io.Float.Input(
                     "pixels_mp", default=2.0, min=0.0, max=64.0, step=0.5,
                     tooltip="Working resolution budget for the depth estimation stage, in millions of pixels "
@@ -100,8 +105,8 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                 ),
                 io.Mask.Input(
                     "mask", optional=True,
-                    tooltip="主体区域掩码（白色 = 主体）。提供后深度归一化/主体拉伸/"
-                            "前额凸起/收敛平面估计聚焦在主体上，让人物更立体；"
+                    tooltip="主体区域掩码（白色 = 主体）。提供后主体拉伸/前额凸起/收敛平面估计"
+                            "都只在主体区域内进行，让人物更立体；主体增强开关关闭时 mask 只影响收敛平面估计；"
                             "输出保持 RGB，背景保留。需要透明背景时直接传入 RGBA 图像。",
                 ),
             ],
@@ -118,15 +123,15 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, model, strength, pixels_mp, mask=None):
+    def fingerprint_inputs(cls, image, model, strength, subject_enhance, pixels_mp, mask=None):
         # The default signature only carries the model filename; track size/mtime
         # of the weight file (and the shared FOV checkpoint) so that replacing a
         # same-named file also invalidates the cache. The pixel budget must be
         # part of the fingerprint or changing it leaves stale results.
-        return [*fingerprint_model_files(model), pixels_mp]
+        return [*fingerprint_model_files(model), pixels_mp, subject_enhance]
 
     @classmethod
-    def execute(cls, image, model, strength, pixels_mp, mask=None) -> io.NodeOutput:
+    def execute(cls, image, model, strength, subject_enhance, pixels_mp, mask=None) -> io.NodeOutput:
         batch = image[:1]
         h, w = batch.shape[1], batch.shape[2]
 
@@ -191,11 +196,13 @@ class ImageXR_MonoToStereo(io.ComfyNode):
             left, right = synthesize_stereo(
                 rgb.to(device), depth.to(device), strength, convergence, max_depth_m,
                 fg=fg.to(device) if fg is not None else None,
+                subject_enhance=subject_enhance,
             )
             left, right = left.cpu(), right.cpu()
         else:
             left, right = synthesize_stereo(
                 rgb, depth, strength, convergence, max_depth_m, fg=fg,
+                subject_enhance=subject_enhance,
             )
         if alpha_composite:
             alpha = fg_src.unsqueeze(0)  # (1, H, W)
@@ -212,6 +219,8 @@ class ImageXR_MonoToStereo(io.ComfyNode):
 
         focal_txt = f"f={focal:.0f}px" if focal else "f=—"
         status = f"{model} · {w}x{h} · {focal_txt} · strength {strength:.3f} · conv {convergence:.2f}(auto) · far {max_depth_m:.1f}m(auto)"
+        if not subject_enhance:
+            status += " · enhance:off"
         if alpha_composite:
             status += " · alpha"
         return io.NodeOutput(

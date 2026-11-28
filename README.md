@@ -28,7 +28,21 @@
   清透明背景，立体屏悬浮在真实环境中）↔ `immersive-vr`（黑底全屏），偏好会被记住。
   右侧叉图标结束会话回到 ComfyUI，Meta 菜单键同样可直接退出。
 
+## 主体遮罩与透明背景
+
+`ImageXR Mono To Stereo` 支持两条主体输入路径，分别解决两件事：
+
+- **人物更立体（mask，RGB 输出）**：连上 `mask` 输入（如 `LoadImageMask` 的 channel=A），
+  深度的主体拉伸、前额凸起与收敛平面估计只在主体区域
+  内进行（而不是整图/阈值启发式）——主体的内部深度梯度得到充分铺开，人脸/胸口等放大处更立体，
+  而背景的 percentile 归一化仍在整图上进行，保留其自身的深度梯度，
+  主体 disparity 约比全图统计强 30%+；输出保持 **RGB，背景保留**。
+- **透明背景（RGBA 输入）**：直接传入透明背景的 RGBA 图像，stereo 输出为 RGBA，
+  左右眼 `left.png` / `right.png` 也是 RGBA —— 在开启透视模式时主体悬浮在真实环境中。
+  若 mask 与 RGBA 源图同时连上，mask 优先用于深度统计，输出不带 Alpha（RGB）。
+
 ## 深度模型解耦
+
 
 `depth/base.py` 定义通用接口 `DepthEstimator.predict(image) -> DepthResult
 (depth_meters, focallength_px)`；`depth/depth_pro_2_adapter.py` 是第一个实现。

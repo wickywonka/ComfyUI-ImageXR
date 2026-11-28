@@ -14,18 +14,20 @@ def _smoothstep(x: torch.Tensor, e0: float, e1: float) -> torch.Tensor:
 def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
     """Normalize (clamped) metric depth to [0,1], 1=near 0=far, robust to sky.
 
-    1%-98% percentile stretch: flat scenes collapse to ~0.5 (no parallax),
-    outliers/sky don't compress the subject.
+    1%-98% percentile stretch over the whole image: flat scenes collapse to ~0.5
+    (no parallax), outliers/sky don't compress the subject. Statistics stay
+    global so the background keeps its own depth gradient; the subject's
+    interior is strengthened by _local_subject_stretch instead.
     """
     flat = z.flatten()
-    lo, hi = torch.quantile(flat, torch.tensor([0.01, 0.98], device=flat.device))
+    lo, hi = torch.quantile(flat, torch.tensor([0.01, 0.98], device=z.device))
     if hi - lo < 1e-4:
         return torch.full_like(z, 0.5)
     d = (hi - z) / (hi - lo)
     return d.clamp_(0.0, 1.0)
 
 
-def _local_subject_stretch(d: torch.Tensor, low_thresh: float = 0.5,
+def _local_subject_stretch(d: torch.Tensor, fg: torch.Tensor | None = None, low_thresh: float = 0.5,
                          out_lo: float = 0.35, out_hi: float = 1.0,
                          gain: float = 1.40) -> torch.Tensor:
     """主体局部拉伸：近区域（normalized d > low_thresh）的深度梯度铺满
@@ -37,7 +39,7 @@ def _local_subject_stretch(d: torch.Tensor, low_thresh: float = 0.5,
     主体自己的 5%-95% 范围摊开到较宽的 [out_lo, out_hi]，再用增益曲线加强
     中部斜率。必须在 bilateral 平滑之前调用，让边缘过渡顺滑自然。
     """
-    mask = d > low_thresh
+    mask = fg.bool() if fg is not None else (d > low_thresh)
     if mask.sum().item() < 100:
         return d
     lo, hi = torch.quantile(d[mask], torch.tensor([0.05, 0.95], device=d.device))
@@ -51,7 +53,7 @@ def _local_subject_stretch(d: torch.Tensor, low_thresh: float = 0.5,
     return out
 
 
-def _frontal_bump(d: torch.Tensor, low_thresh: float = 0.5,
+def _frontal_bump(d: torch.Tensor, fg: torch.Tensor | None = None, low_thresh: float = 0.5,
                   amp: float = 0.30, cy_frac: float = 0.32,
                   sigma_frac: float = 0.42, lo_ref: float = 0.35) -> torch.Tensor:
     """frontal 人像凸起先验：在主体区域按椭圆高斯分布叠加一个向近端的 bump，
@@ -61,7 +63,7 @@ def _frontal_bump(d: torch.Tensor, low_thresh: float = 0.5,
     属于 frontal 人像专用的几何先验——正面人像的原始 depth 梯度近似平坦，
     只靠数据拉伸难以让人脸读出 3D。必须在 bilateral 平滑之前调用。
     """
-    mask = d > low_thresh
+    mask = fg.bool() if fg is not None else (d > low_thresh)
     if mask.sum().item() < 100:
         return d
     ys, xs = torch.nonzero(mask, as_tuple=True)
@@ -90,16 +92,17 @@ def auto_max_depth_m(depth: torch.Tensor) -> float:
     return min(max(far, 1.0), 500.0)
 
 
-def auto_convergence(depth: torch.Tensor, max_depth_m: float) -> float:
+def auto_convergence(depth: torch.Tensor, max_depth_m: float, fg: torch.Tensor | None = None) -> float:
     """Screen-plane depth (0=far, 1=near) derived from the subject: the median
-    normalized depth of the foreground region (d > 0.5). The screen plane then
-    cuts through the subject, so its silhouette and internal gradient sit around
-    the plane and the background recedes behind it. Falls back to the overall
-    20th percentile when no foreground is detected."""
+    normalized depth of the foreground region (explicit foreground mask when
+    given, else d > 0.5). The screen plane then cuts through the subject, so its
+    silhouette and internal gradient sit around the plane and the background
+    recedes behind it. Falls back to the overall 20th percentile when no
+    foreground is detected."""
     z = torch.where(torch.isfinite(depth), depth, torch.full_like(depth, max_depth_m))
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
     d = _percentile_depth(z)
-    subj = d > 0.5
+    subj = fg.bool() if fg is not None else (d > 0.5)
     if subj.sum().item() < 100:
         return float(torch.quantile(d.flatten(), 0.20))
     return float(torch.quantile(d[subj], 0.50))
@@ -285,6 +288,7 @@ def synthesize_stereo(
     strength: float = 0.010,
     convergence: float | None = None,
     max_depth_m: float | None = None,
+    fg: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Warp one view into rectified left/right images from metric depth.
 
@@ -305,15 +309,18 @@ def synthesize_stereo(
         strength: max total disparity as a fraction of width. 0.007 weak /
             0.010 mid / 0.018 strong (reference presets).
         convergence: depth (0=far, 1=near) that sits exactly on the screen
-            plane; nearer pops out, farther recedes. None = auto (20th
-            percentile of normalized depth, screen in the background side).
+            plane; nearer pops out, farther recedes. None = auto (median of
+            normalized depth over the foreground region).
         max_depth_m: clamp for sky/void depth. None = auto (99th percentile of
             finite depth, clamped to 5-500m).
+        fg: optional foreground mask (H, W), bool/float; the subject region for
+            depth normalization, subject stretch, frontal bump and convergence
+            estimation. None = whole image.
     """
     if max_depth_m is None:
         max_depth_m = auto_max_depth_m(depth)
     if convergence is None:
-        convergence = auto_convergence(depth, max_depth_m)
+        convergence = auto_convergence(depth, max_depth_m, fg=fg)
 
     device = image.device
 
@@ -322,8 +329,8 @@ def synthesize_stereo(
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
 
     d = _percentile_depth(z)
-    d = _local_subject_stretch(d)
-    d = _frontal_bump(d)
+    d = _local_subject_stretch(d, fg=fg)
+    d = _frontal_bump(d, fg=fg)
     d = _asym_bilateral(d, image)
     d = _gaussian_blur(d)
     edgeW = _edge_fade(image.shape[-1], device)

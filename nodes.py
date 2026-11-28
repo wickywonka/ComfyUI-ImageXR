@@ -78,10 +78,13 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                 "Estimates metric depth from a single image and synthesizes a "
                 "rectified left/right stereo pair (returned as a side-by-side "
                 "image). Connect stereo to the ImageXR VR Viewer (the required "
-                "output node) to preview and enter WebXR on the headset."
+                "output node) to preview and enter WebXR on the headset. "
+                "Pass an RGBA image to keep transparency (the pair floats in passthrough mode). "
+                "Pass a subject mask instead to keep the background and make the person more 3D."
             ),
             inputs=[
-                io.Image.Input("image", tooltip="Source image; the first one of the batch is used."),
+                io.Image.Input("image", tooltip="Source image; the first one of the batch is used. "
+                                                "RGBA images are kept as-is; otherwise pass a mask input."),
                 *cls._model_combo(),
                 io.Float.Input(
                     "strength", default=0.018, min=0.002, max=0.030, step=0.001,
@@ -94,6 +97,12 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                             "(e.g. 1.5 = 1.5 MP). The image is downscaled to this area and only the depth is taken from "
                             "the downscaled image; stereo parallax still uses the original resolution. 0 = native "
                             "resolution (unchanged behavior).",
+                ),
+                io.Mask.Input(
+                    "mask", optional=True,
+                    tooltip="主体区域掩码（白色 = 主体）。提供后深度归一化/主体拉伸/"
+                            "前额凸起/收敛平面估计聚焦在主体上，让人物更立体；"
+                            "输出保持 RGB，背景保留。需要透明背景时直接传入 RGBA 图像。",
                 ),
             ],
             outputs=[
@@ -109,7 +118,7 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, model, strength, pixels_mp):
+    def fingerprint_inputs(cls, image, model, strength, pixels_mp, mask=None):
         # The default signature only carries the model filename; track size/mtime
         # of the weight file (and the shared FOV checkpoint) so that replacing a
         # same-named file also invalidates the cache. The pixel budget must be
@@ -117,12 +126,13 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         return [*fingerprint_model_files(model), pixels_mp]
 
     @classmethod
-    def execute(cls, image, model, strength, pixels_mp) -> io.NodeOutput:
+    def execute(cls, image, model, strength, pixels_mp, mask=None) -> io.NodeOutput:
         batch = image[:1]
         h, w = batch.shape[1], batch.shape[2]
 
         estimator = create_estimator(model)  # model = weight filename in models/depth
-        rgb = batch[0].permute(2, 0, 1).float()  # (3, H, W) 0..1
+        rgb = batch[0][..., :3].permute(2, 0, 1).float()  # (3, H, W) 0..1
+        image_alpha = batch[0][..., 3] if batch.shape[-1] == 4 else None  # RGBA source carries its own alpha
 
         # Pixel budget: downscale only the depth-estimation input, never the
         # parallax path. The restored depth is interpolated back to the source
@@ -152,19 +162,49 @@ class ImageXR_MonoToStereo(io.ComfyNode):
             )[0, 0]
             depth = torch.where(fin_up > 0.5, depth, torch.tensor(float("inf")))
         max_depth_m = auto_max_depth_m(depth)
-        convergence = auto_convergence(depth, max_depth_m)
+
+        # 主体掩码：显式 mask 或 RGBA 源的 Alpha 通道。深度统计、主体拉伸、前额凸起
+        # 和收敛平面都以它为依据（人物本身的深度分布而非整图）。
+        # 注意：显式 mask 只聚焦深度统计，不产出透明通道 —— 背景保留；
+        # 只有 RGBA 源图会把 Alpha 带入输出（透明背景 / 透视模式）。
+        fg_src = None
+        alpha_composite = False
+        if mask is not None:
+            fg_src = mask[0] if mask.dim() == 3 else mask[0, ..., 0]
+            fg_src = fg_src.float().clamp(0.0, 1.0).cpu()
+            if fg_src.shape[-2:] != (h, w):
+                fg_src = F.interpolate(
+                    fg_src.unsqueeze(0).unsqueeze(0), size=(h, w),
+                    mode="bilinear", align_corners=False,
+                )[0, 0]
+        elif image_alpha is not None:
+            fg_src = image_alpha.float().clamp(0.0, 1.0).cpu()
+            alpha_composite = True
+        fg = (fg_src > 0.5) if fg_src is not None else None
+        if fg is not None and fg.sum().item() < 100:
+            fg = None  # 主体区域太碎，回退全图统计
+
+        convergence = auto_convergence(depth, max_depth_m, fg=fg)
 
         device = mm.get_torch_device()
         if device.type != "cpu":
             left, right = synthesize_stereo(
                 rgb.to(device), depth.to(device), strength, convergence, max_depth_m,
+                fg=fg.to(device) if fg is not None else None,
             )
             left, right = left.cpu(), right.cpu()
         else:
             left, right = synthesize_stereo(
-                rgb, depth, strength, convergence, max_depth_m,
+                rgb, depth, strength, convergence, max_depth_m, fg=fg,
             )
-        stereo = torch.cat([left, right], dim=2)  # (3, H, 2W) 左右并排
+        if alpha_composite:
+            alpha = fg_src.unsqueeze(0)  # (1, H, W)
+            stereo = torch.cat([
+                torch.cat([left, alpha], dim=0),
+                torch.cat([right, alpha], dim=0),
+            ], dim=2)  # (4, H, 2W): left/right side by side, RGBA instead of RGB
+        else:
+            stereo = torch.cat([left, right], dim=2)  # (3, H, 2W) 左右并排
         depth_img = _depth_preview(depth, max_depth_m)
 
         def _img(t: torch.Tensor) -> torch.Tensor:
@@ -172,6 +212,8 @@ class ImageXR_MonoToStereo(io.ComfyNode):
 
         focal_txt = f"f={focal:.0f}px" if focal else "f=—"
         status = f"{model} · {w}x{h} · {focal_txt} · strength {strength:.3f} · conv {convergence:.2f}(auto) · far {max_depth_m:.1f}m(auto)"
+        if alpha_composite:
+            status += " · alpha"
         return io.NodeOutput(
             _img(stereo), _img(depth_img),
             ui=ui.PreviewText(status),
@@ -217,7 +259,10 @@ class ImageXR_VR_Viewer(io.ComfyNode):
         # 平板预览：在汇合缝隙处加一条黑色分隔线，把硬切变成刻意的分界
         # (VR 配对图 left/right.png 保留原始无缝内容)
         div = max(4, w // 500)
-        divider = torch.zeros(3, h, div, device=st.device)
+        n_ch = st.shape[0]
+        divider = torch.zeros(n_ch, h, div, device=st.device)
+        if n_ch == 4:
+            divider[3] = 1.0
         stereo_preview = torch.cat([lb, divider, rb], dim=2)
         stereo_file = _save_png(stereo_preview, os.path.join(out_dir, "stereo.png"))
 

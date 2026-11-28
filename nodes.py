@@ -9,7 +9,7 @@ from comfy_api.latest import io, ui
 import folder_paths
 from comfy import model_management as mm
 
-from .depth import create_estimator, list_model_files
+from .depth import create_estimator, fingerprint_model_files, list_model_files
 from .stereo import synthesize_stereo, auto_convergence, auto_max_depth_m
 
 LATEST_DIR = os.path.join("imagexr", "latest")
@@ -83,6 +83,13 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                 ),
             ],
         )
+
+    @classmethod
+    def fingerprint_inputs(cls, image, model, strength):
+        # The default signature only carries the model filename; track size/mtime
+        # of the weight file (and the shared FOV checkpoint) so that replacing a
+        # same-named file also invalidates the cache.
+        return fingerprint_model_files(model)
 
     @classmethod
     def execute(cls, image, model, strength) -> io.NodeOutput:

@@ -4,6 +4,7 @@ import os
 import re
 
 from .base import DepthEstimator, DepthResult
+from .depth_pro_2_adapter import _FOV_FILE_RE
 from .depth_pro_2_adapter import create_estimator as _create_pro_2
 from .depth_pro_2_adapter import list_model_files as _list_pro_2
 from .moge_adapter import create_estimator as _create_moge
@@ -11,7 +12,9 @@ from .moge_adapter import list_model_files as _list_moge
 from .da3_adapter import create_estimator as _create_da3
 from .da3_adapter import list_model_files as _list_da3
 
-__all__ = ["DepthEstimator", "DepthResult", "create_estimator", "list_model_files"]
+import folder_paths
+
+__all__ = ["DepthEstimator", "DepthResult", "create_estimator", "list_model_files", "fingerprint_model_files"]
 
 _MOGE_FILE_RE = re.compile(r"moge-([123])-.*\.pt$")
 _DA3_FILE_RE = re.compile(r"(da3mono|da3metric)-large-.*\.safetensors$")
@@ -28,3 +31,25 @@ def create_estimator(model_file: str) -> DepthEstimator:
     if _DA3_FILE_RE.search(base):
         return _create_da3(model_file)
     return _create_pro_2(model_file)
+
+
+def fingerprint_model_files(model_file: str) -> list:
+    """File fingerprints for the weight files a run depends on.
+
+    Size/mtime, not content hash: checkpoints can be multi-GB and fingerprints
+    run on every prompt. Depth Pro 2 also loads a shared FOV checkpoint chosen
+    by name pattern, so it is fingerprinted too.
+    """
+    main_path = folder_paths.get_full_path("depth", model_file)
+    if main_path is None:
+        return [model_file]
+    st = os.stat(main_path)
+    parts = [model_file, st.st_size, st.st_mtime_ns]
+    if not _MOGE_FILE_RE.search(os.path.basename(model_file)) and not _DA3_FILE_RE.search(os.path.basename(model_file)):
+        fov_file = next((f for f in folder_paths.get_filename_list("depth") if _FOV_FILE_RE.search(f)), None)
+        if fov_file:
+            fov_path = folder_paths.get_full_path("depth", fov_file)
+            st = os.stat(fov_path)
+            parts.append((fov_file, st.st_size, st.st_mtime_ns))
+    return parts
+

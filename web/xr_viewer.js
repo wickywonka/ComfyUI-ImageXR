@@ -27,13 +27,13 @@
  *   （select）射线打中即触发；头显 Meta 菜单键同样可以直接结束会话。
  *   按钮平时压暗（40% 透明度），射线指上去时平滑淡入全亮；每个按钮下有圆形毛玻璃底板。
  * - 左摇杆（xr-standard axes[3] = thumbstick Y，前推为负）前后推屏幕：双手柄取和，屏幕朝头部前移/后退，
- *   距离钳制在 [0.5, 8.0] 米（相对 1.5m 的固定默认距离），按钮/光标同步跟随。
+ *   距离钳制在 [0.5, 8.0] 米（相对 1.0m 的固定默认距离），按钮/光标同步跟随。
  * - 抓握键（xr-standard buttons[1]，squeeze）按住时：射线与屏幕墙面的交点作为抓点，
  *   手部跟随抓点拖动屏幕（平面内 x/y 平移，限位 1.2m × 0.9m），松开即停。
- * - 四角缩放手柄：扳机键（xr-standard buttons[0]，trigger）按住 + 射线指向角点时，
- *   以**图片中心**为轴缩放（无论哪个角点触发，图片中心固定、四周向外或向内变化，钳制 0.3×–2.5×，且不能超过不压住按钮的上限）；
- *   缩放时抓点等比缩放，按钮保持原始大小/位置。未命中角点时扳机无缩放。
- *   把手为白色圆角直角 L 形线，悬停时放大。
+ * - 右下角缩放把手：扳机键（xr-standard buttons[0]，trigger）按住 + 射线指向右下角时，
+ *   以**图片中心**为轴缩放（图片中心固定、四周向外或向内变化，钳制 0.3×–2.5×，且不能超过不压住按钮的上限）；
+ *   缩放时抓点大小固定不变、位置跟随右下角，按钮保持原始大小/位置。未命中右下角时扳机无缩放。
+ *   把手为右下角一个白色发光点，发光由中心亮向边缘暗渐变，悬停时放大。
  * - xr-standard buttons[5]（Quest 右手 B / 左手 Y）按下即退出 WebXR，沿边沿触发防连发。
  * - 不加载控制器 3D 模型（XRControllerModelFactory 需运行时从 CDN 拉资产，
  *   违反无联网原则），线框射线已足够瞄准。
@@ -45,23 +45,26 @@ let active = null;
 
 let preferredPassthrough = false;   // 记住用户上次的透视偏好，节点按钮重进时沿用
 
-// 虚拟屏幕按「人像等值」恒定高度：人像 1.7m 站 1.5m 处，画面人物占高 90%
+// 虚拟屏幕按「人像等值」恒定高度：人像 1.7m 站 1.0m 处，画面人物占高 90%，再降 40%。
 // 屏幕定位（横图）：图片从顶往下 1/4 处对齐头显高度（屏幕中心下移 screenH/4）。
 // 屏幕定位（竖图）：图片底边对齐 XR 空间地面（local-floor 中地面即 y=0），
 // 屏幕中心位于 screenH/2，按钮改在图片上方（下方已是地面）。
-// → 屏幕高 = 1.7 / 0.9 ≈ 1.89m。屏幕宽 = 1.89m × 实际宽高比，随图像自动换算。
-// 换算表（屏幕高 1.89m）：2:3≈1.26m、3:2≈2.83m、3:4≈1.42m、4:3≈2.52m、9:16≈1.06m、
-// 16:9≈3.36m、1:1≈1.89m、21:9≈4.41m、9:21≈0.81m。
-const FRAME_H_M = 1.89;
+// → 屏幕高 = 1.7 / 0.9 × 0.6 ≈ 1.13m。竖图（aspect<1）高度固定 1.13m，
+// 横图宽度封顶 1.6m，高度按图像比例自动缩小。
+// 换算表：2:3(竖)≈0.75×1.13m、3:2(横,封顶)≈1.60×1.07m、3:4(竖)≈0.85×1.13m、
+// 4:3(横)≈1.51×1.13m、9:16(竖)≈0.64×1.13m、16:9(横,封顶)≈1.60×0.90m、
+// 1:1≈1.13×1.13m、21:9(横,封顶)≈1.60×0.69m、9:21(竖)≈0.48×1.13m。
+const FRAME_H_M = 1.13;
+const LANDSCAPE_MAX_W_M = 1.6;
 const BTN = { w: 0.16, h: 0.16, gap: 0.18, pairGap: 0.06 };
 const MOVE_MIN_M = 0.5, MOVE_MAX_M = 8.0, MOVE_SPEED = 1.6, MOVE_DEADZONE = 0.12;
 const DRAG_LIMIT_X = 1.2, DRAG_LIMIT_Y = 0.9;
 const CORNERS = [
-  { dirX: 1, dirY: 1 }, { dirX: -1, dirY: 1 },
-  { dirX: 1, dirY: -1 }, { dirX: -1, dirY: -1 },
+  { dirX: 1, dirY: -1 },   // 仅右下角
 ];
 const CORNER_HIT_DIST = 0.25;
-const HANDLE_SIZE = 0.14;      // 角点把手平面边长（米）
+const HANDLE_SIZE = 0.04;      // 发光点平面边长（米）
+const HANDLE_OFFSET_M = 0.05;   // 发光点中心离右下角的外偏距离（米）
 const COLOR_IDLE = 0xffffff;
 const COLOR_HIT = 0xff4444;
 
@@ -78,12 +81,12 @@ export function closeActiveXR() {
  * @param {object} opts
  * @param {string} opts.left  左眼图 URL
  * @param {string} opts.right 右眼图 URL
- * @param {number} [opts.distance] 屏幕距离（米，默认 1.5）
+ * @param {number} [opts.distance] 屏幕距离（米，默认 1.0）
  * @param {boolean} [opts.passthrough] 透视模式（immersive-ar）
  * @param {Function} [opts.onEnd] 会话结束回调
  * @returns {Promise<{close: () => Promise<void>}>}
  */
-export async function enterImageXR({ left, right, distance = 1.5, passthrough = false, onEnd }) {
+export async function enterImageXR({ left, right, distance = 1.0, passthrough = false, onEnd }) {
   await loadAppLocale();
   if (active) await active.close();
   if (!("xr" in navigator)) throw new Error(pick("此浏览器不支持 WebXR", "This browser does not support WebXR"));
@@ -106,8 +109,12 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
   ]);
   const aspect = texL.image.width / texL.image.height;
   const isPortrait = aspect < 1;
-  const screenH = FRAME_H_M;
-  const screenW = screenH * aspect;
+  let screenH = FRAME_H_M;
+  let screenW = screenH * aspect;
+  if (!isPortrait && screenW > LANDSCAPE_MAX_W_M) {
+    screenW = LANDSCAPE_MAX_W_M;
+    screenH = screenW / aspect;
+  }
 
   // 透视（immersive-ar）要求 canvas 透明且可见（display:none 会让 Quest 浏览器
   // 不合成 passthrough 层）。XR 期间头显显示的是 XR 层而非页面，透明 canvas 无副作用。
@@ -214,17 +221,15 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
   screen.position.set(0, 0, 0);
   screenGroup.add(screen);
 
-  // 四角缩放把手：扳机键（buttons[0] = trigger）按住 + 指向角点 → 以对角为轴缩放整张图片。
-  // 把手为白色圆角直角 L 形线（texture 的 elbow 在右上、两臂朝左/朝下）；
-  // mesh.scale 用 ±1 镜像对齐各角点，mesh 中心 = 角点 - dir * 半边（使 elbow 精确贴住角点）。
-  const handleTex = makeCornerHandleTexture();
+  // 右下角缩放把手：扳机键（buttons[0] = trigger）按住 + 指向右下角 → 以图片中心为轴缩放整张图片。
+  // 把手为白色发光点，中心略微外偏贴近右下角（发光由中心亮向边缘暗渐变）。
+  const dotTex = makeGlowDotTexture();
   const cornerHandles = CORNERS.map((c) => {
     const mesh = new THREE.Mesh(
       new THREE.PlaneGeometry(HANDLE_SIZE, HANDLE_SIZE),
-      new THREE.MeshBasicMaterial({ map: handleTex, transparent: true, side: THREE.DoubleSide })
+      new THREE.MeshBasicMaterial({ map: dotTex, transparent: true, depthWrite: false, side: THREE.DoubleSide })
     );
-    mesh.position.set(c.dirX * (screenW / 2 - HANDLE_SIZE / 2), c.dirY * (screenH / 2 - HANDLE_SIZE / 2), 0.02);
-    mesh.scale.set(c.dirX, c.dirY, 1);
+    mesh.position.set(c.dirX * (screenW / 2 + HANDLE_OFFSET_M), c.dirY * (screenH / 2 + HANDLE_OFFSET_M), 0.02);
     mesh.visible = false;
     screenGroup.add(mesh);
     return { mesh, dirX: c.dirX, dirY: c.dirY };
@@ -350,8 +355,8 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
   let dragX = 0, dragY = 0;   // 屏幕在空间中的 x/y 偏移（抓握拖动产生）
   let panDragging = false;    // 抓握平移拖动进行中
   let dragAnchor = null;      // 抓点相对屏幕中心的 (x, y)
-  let screenScale = 1.0;      // 四角拖拽缩放倍率（1.0 = 默认）
-  let resizeCorner = null;    // 扳机缩放命中的角点（空 = 未缩放）
+  let screenScale = 1.0;      // 右下角抓点缩放倍率（1.0 = 默认）
+  let resizeCorner = null;    // 扳机缩放命中的右下角点（空 = 未缩放）
   let hoverCornerIdx = -1;
   const exitLatch = [false, false];
 
@@ -491,8 +496,8 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
       if (squeezeOn) squeezeActive = true;
       if (triggerOn) triggerActive = true;
 
-      // 扳机键（buttons[0] = trigger）：命中四角时按**屏幕中心**轴缩放图片
-      // （图片中心固定，无论从哪个角触发，四周向外或向内变化）
+      // 扳机键（buttons[0] = trigger）：命中右下角时按**屏幕中心**轴缩放图片
+      // （图片中心固定，四周向外或向内变化）
       if (triggerOn && hitPoint) {
         const localX = hitPoint.x - (dragX + gx);
         const localY = hitPoint.y - (dragY + groupY);
@@ -520,7 +525,7 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
         }
       }
 
-      // 抓握键（buttons[1] = squeeze）：平移拖动整张屏幕（不参与四角缩放）
+      // 抓握键（buttons[1] = squeeze）：平移拖动整张屏幕（不参与抓点缩放）
       if (squeezeOn && hitPoint && !resizeCorner) {
         if (!panDragging) {
           panDragging = true;
@@ -531,7 +536,7 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
         }
       }
 
-      // 角点悬停高亮（光标变红 + 对应把手变红变大）
+      // 右下角悬停高亮（光标变红 + 发光点变红变大）
       if (hitPoint) {
         const localX2 = hitPoint.x - (dragX + gx);
         const localY2 = hitPoint.y - (dragY + groupY);
@@ -601,21 +606,19 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
     }
     if (!triggerActive) resizeCorner = null;
 
-    // 角把手默认隐藏，仅当指针悬停在角点上时显示并高亮。
-    // 把手中心 = 角点 - dir * 当前视觉半边，使 L 形肘部精确贴住角点
-    // （高亮时视觉尺寸为 1.6 倍，必须按高亮后的尺寸算位置，否则会穿出角点）。
+    // 发光点默认隐藏，仅当指针悬停在右下角时显示并高亮（悬停时 1.6 倍放大）。
+    // 点中心以右下角为基点外偏一小段，始终贴近右下角边缘（高亮放大后向外扩散，不遮挡图片）。
     for (let i = 0; i < cornerHandles.length; i++) {
       const h = cornerHandles[i];
       const active = i === hoverCornerIdx;
-      const s = screenScale * (active ? 1.6 : 1.0);   // 抓点等比缩放
-      const visualHandle = HANDLE_SIZE * s;
+      const s = active ? 1.6 : 1.0;   // 点大小固定，不随图片缩放变化（悬停时 1.6 倍）
       h.mesh.visible = active;
       h.mesh.material.color.setHex(0xffffff);   // 抓点始终白色
       h.mesh.position.set(
-        h.dirX * (curW / 2 - visualHandle / 2),
-        h.dirY * (curH / 2 - visualHandle / 2),
+        h.dirX * (curW / 2 + HANDLE_OFFSET_M),
+        h.dirY * (curH / 2 + HANDLE_OFFSET_M),
         0.02);
-      h.mesh.scale.set(h.dirX * s, h.dirY * s, 1);
+      h.mesh.scale.set(s, s, 1);
     }
 
     // 屏幕保持空间锁定：无锚点时固定在 local-floor 参考空间；有锚点时跟随锚点
@@ -637,25 +640,20 @@ export function isImageXRActive() {
   return active !== null && active.running;
 }
 
-function makeCornerHandleTexture() {
-  // 白色圆角直角 L 形线：elbow 在画布右上角附近，两臂朝左和朝下（面向屏幕内侧）。
-  // lineJoin=round + lineCap=round 让拐角和线头都是圆角。
+function makeGlowDotTexture() {
+  // 白色径向发光点：中心亮，向边缘逐渐变暗直至透明。
   const size = 128;
   const c = document.createElement("canvas");
   c.width = size;
   c.height = size;
   const ctx = c.getContext("2d");
-  ctx.strokeStyle = "#ffffff";
-  ctx.lineWidth = 16;
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-  const margin = 12;
-  const arm = 88;
-  ctx.beginPath();
-  ctx.moveTo(size - margin - arm, margin);
-  ctx.lineTo(size - margin, margin);
-  ctx.lineTo(size - margin, margin + arm);
-  ctx.stroke();
+  const grad = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  grad.addColorStop(0.0, "rgba(255,255,255,1.0)");
+  grad.addColorStop(0.25, "rgba(255,255,255,0.85)");
+  grad.addColorStop(0.55, "rgba(255,255,255,0.35)");
+  grad.addColorStop(1.0, "rgba(255,255,255,0.0)");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
   return t;

@@ -155,7 +155,13 @@ class ImageXR_VR_Viewer(io.ComfyNode):
         os.makedirs(out_dir, exist_ok=True)
         left_file = _save_png(lb, os.path.join(out_dir, "left.png"))
         right_file = _save_png(rb, os.path.join(out_dir, "right.png"))
-        stereo_file = _save_png(st, os.path.join(out_dir, "stereo.png"))
+
+        # 平板预览：在汇合缝隙处加一条黑色分隔线，把硬切变成刻意的分界
+        # (VR 配对图 left/right.png 保留原始无缝内容)
+        div = max(4, w // 500)
+        divider = torch.zeros(3, h, div, device=st.device)
+        stereo_preview = torch.cat([lb, divider, rb], dim=2)
+        stereo_file = _save_png(stereo_preview, os.path.join(out_dir, "stereo.png"))
 
         status = f"{w}x{h} · VR pair in output/{LATEST_DIR}"
         return io.NodeOutput(ui={

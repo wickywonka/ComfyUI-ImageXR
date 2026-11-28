@@ -39,13 +39,9 @@
  *   违反无联网原则），线框射线已足够瞄准。
  */
 import * as THREE from "./vendor/three.module.js";
+import { loadAppLocale, pick } from "./i18n.js";
 
 let active = null;
-// 与 ComfyUI 前端自动检测的语言一致：跟随浏览器语言（zh → 中文，其余 → 英文）
-const isZh = () =>
-  (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language])
-    .some((l) => (l || "").toLowerCase().startsWith("zh"));
-const pick = (zh, en) => (isZh() ? zh : en);
 
 let preferredPassthrough = false;   // 记住用户上次的透视偏好，节点按钮重进时沿用
 
@@ -88,6 +84,7 @@ export function closeActiveXR() {
  * @returns {Promise<{close: () => Promise<void>}>}
  */
 export async function enterImageXR({ left, right, distance = 1.5, passthrough = false, onEnd }) {
+  await loadAppLocale();
   if (active) await active.close();
   if (!("xr" in navigator)) throw new Error(pick("此浏览器不支持 WebXR", "This browser does not support WebXR"));
 

@@ -7,18 +7,14 @@
  */
 import { app } from "../../../scripts/app.js";
 import { enterImageXR, isImageXRActive, closeActiveXR, getPreferredPassthrough } from "./xr_viewer.js";
-
-// 与 ComfyUI 前端自动检测的语言一致：跟随浏览器语言（zh → 中文，其余 → 英文）
-const isZh = () =>
-  (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language])
-    .some((l) => (l || "").toLowerCase().startsWith("zh"));
-const pick = (zh, en) => (isZh() ? zh : en);
+import { loadAppLocale, pick } from "./i18n.js";
 
 app.registerExtension({
   name: "imagexr.vr-viewer",
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== "ImageXR_VR_Viewer") return;
 
+    await loadAppLocale();
     const onCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
       const result = onCreated ? onCreated.apply(this, arguments) : undefined;

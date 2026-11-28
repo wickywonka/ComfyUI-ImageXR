@@ -101,7 +101,7 @@ def _model_combo():
     files = list_model_files()
     return [
         io.Combo.Input(
-            "model", options=files, default=files[0] if files else None,
+            "model", options=files,
             tooltip="Depth model weight file in models/depth (Depth Pro 2, MoGe, DA3 or PXDepth). "
                     "Only files actually present are listed; put new .pt files there "
                     "and restart ComfyUI.",

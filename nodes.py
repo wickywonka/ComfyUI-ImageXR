@@ -4,6 +4,7 @@ import os
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from comfy_api.latest import io, ui
 import folder_paths
@@ -13,6 +14,22 @@ from .depth import create_estimator, fingerprint_model_files, list_model_files
 from .stereo import synthesize_stereo, auto_convergence, auto_max_depth_m
 
 LATEST_DIR = os.path.join("imagexr", "latest")
+
+
+def _depth_work_size(h: int, w: int, pixels_mp: float) -> tuple[int, int] | None:
+    """Downscale target (H, W) to at most `pixels_mp` million pixels, keeping
+    aspect ratio, rounded down to a multiple of 14 (the PXDepth patch size;
+    harmless for other models). Returns None when the downscale would not be
+    meaningful (image already within budget or too small)."""
+    area = pixels_mp * 1e6
+    if h <= 0 or w <= 0 or area <= 0 or h * w <= area:
+        return None
+    aspect = w / h
+    new_w = max(14, (int(round((area * aspect) ** 0.5)) // 14) * 14)
+    new_h = max(14, (int(round(new_w / aspect)) // 14) * 14)
+    if new_h * new_w >= h * w:
+        return None
+    return new_h, new_w
 
 
 def _depth_preview(depth: torch.Tensor, max_depth_m: float) -> torch.Tensor:
@@ -44,7 +61,7 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         return [
             io.Combo.Input(
                 "model", options=files, default=files[0] if files else None,
-                tooltip="Depth model weight file in models/depth (Depth Pro 2 or MoGe). "
+                tooltip="Depth model weight file in models/depth (Depth Pro 2, MoGe, DA3 or PXDepth). "
                         "Only files actually present are listed; put new .pt files there "
                         "and restart ComfyUI.",
             )
@@ -71,6 +88,13 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                     tooltip="Max disparity as a fraction of image width. "
                             "0.007 weak / 0.010 mid / 0.018 strong.",
                 ),
+                io.Float.Input(
+                    "pixels_mp", default=2.0, min=0.0, max=64.0, step=0.5,
+                    tooltip="Working resolution budget for the depth estimation stage, in millions of pixels "
+                            "(e.g. 1.5 = 1.5 MP). The image is downscaled to this area and only the depth is taken from "
+                            "the downscaled image; stereo parallax still uses the original resolution. 0 = native "
+                            "resolution (unchanged behavior).",
+                ),
             ],
             outputs=[
                 io.Image.Output(
@@ -85,36 +109,63 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, model, strength):
+    def fingerprint_inputs(cls, image, model, strength, pixels_mp):
         # The default signature only carries the model filename; track size/mtime
         # of the weight file (and the shared FOV checkpoint) so that replacing a
-        # same-named file also invalidates the cache.
-        return fingerprint_model_files(model)
+        # same-named file also invalidates the cache. The pixel budget must be
+        # part of the fingerprint or changing it leaves stale results.
+        return [*fingerprint_model_files(model), pixels_mp]
 
     @classmethod
-    def execute(cls, image, model, strength) -> io.NodeOutput:
+    def execute(cls, image, model, strength, pixels_mp) -> io.NodeOutput:
         batch = image[:1]
         h, w = batch.shape[1], batch.shape[2]
 
         estimator = create_estimator(model)  # model = weight filename in models/depth
         rgb = batch[0].permute(2, 0, 1).float()  # (3, H, W) 0..1
-        result = estimator.predict(rgb)  # focal length auto-estimated via FOV model
+
+        # Pixel budget: downscale only the depth-estimation input, never the
+        # parallax path. The restored depth is interpolated back to the source
+        # resolution; the stereo synthesis keeps using the original rgb.
+        work_size = _depth_work_size(h, w, pixels_mp)
+        if work_size is not None:
+            new_h, new_w = work_size
+            work_rgb = F.interpolate(
+                rgb.unsqueeze(0), size=(new_h, new_w), mode="bilinear", align_corners=False
+            )[0]
+        else:
+            work_rgb = rgb
+        result = estimator.predict(work_rgb)  # focal length auto-estimated via FOV model
         focal = result.focallength_px  # None when the backend has no camera head
-        max_depth_m = auto_max_depth_m(result.depth)
-        convergence = auto_convergence(result.depth, max_depth_m)
+        depth = result.depth
+        if (depth.shape[-2], depth.shape[-1]) != (h, w):
+            # Restore to the original resolution, preserving non-finite (invalid)
+            # pixels as inf instead of letting inf blend into neighbouring pixels.
+            fin = torch.isfinite(depth)
+            safe = torch.where(fin, depth, torch.zeros_like(depth))
+            depth = F.interpolate(
+                safe.unsqueeze(0).unsqueeze(0), size=(h, w),
+                mode="bilinear", align_corners=False,
+            )[0, 0]
+            fin_up = F.interpolate(
+                fin.float().unsqueeze(0).unsqueeze(0), size=(h, w), mode="nearest"
+            )[0, 0]
+            depth = torch.where(fin_up > 0.5, depth, torch.tensor(float("inf")))
+        max_depth_m = auto_max_depth_m(depth)
+        convergence = auto_convergence(depth, max_depth_m)
 
         device = mm.get_torch_device()
         if device.type != "cpu":
             left, right = synthesize_stereo(
-                rgb.to(device), result.depth.to(device), strength, convergence, max_depth_m,
+                rgb.to(device), depth.to(device), strength, convergence, max_depth_m,
             )
             left, right = left.cpu(), right.cpu()
         else:
             left, right = synthesize_stereo(
-                rgb, result.depth, strength, convergence, max_depth_m,
+                rgb, depth, strength, convergence, max_depth_m,
             )
         stereo = torch.cat([left, right], dim=2)  # (3, H, 2W) 左右并排
-        depth_img = _depth_preview(result.depth, max_depth_m)
+        depth_img = _depth_preview(depth, max_depth_m)
 
         def _img(t: torch.Tensor) -> torch.Tensor:
             return t.permute(1, 2, 0).unsqueeze(0)  # (3,H,W) -> (1,H,W,3)

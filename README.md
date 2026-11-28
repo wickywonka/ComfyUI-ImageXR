@@ -2,13 +2,13 @@
 
 单目图像 → 立体视觉（WebXR）。
 
-- `ImageXR_MonoToStereo` 节点：跑单目深度（对接 Apple **Depth Pro 2**，s/b/l/h，微软 **MoGe** v3 vitl/vitg，**Depth Anything 3** mono-large），
+- `ImageXR_MonoToStereo` 节点：跑单目深度（对接 Apple **Depth Pro 2**，s/b/l/h，微软 **MoGe** v3 vitl/vitg，**Depth Anything 3** mono-large，**PXDepth**），
   由 metric depth 合成校正后的左右眼图像，主输出为 `stereo`（并排左右图），接给
   Viewer 节点；`depth` 为可选输出，按需连接。
 
 ## 节点参数
 
-只需手动调 `strength`（默认 0.018，0.007 弱 / 0.010 中 / 0.018 强），决定前景弹出幅度。其余参数按深度自动推导，不再暴露为节点输入：
+只需手动调 `strength`（默认 0.018，0.007 弱 / 0.010 中 / 0.018 强），决定前景弹出幅度。其余参数按深度自动推导，不再暴露为节点输入。`pixels_mp`（单位：百万像素，默认 2.0）可限制深度估计的工作分辨率：节点会把图片缩到不超过该像素面积的尺寸再交给模型，深度恢复到原分辨率后做视差合成——缩放的图片只用于测深度，立体渲染仍走原分辨率图片；0 表示不缩放。
 
 - `focal_px` —— 焦距由 FOV 模型自动估计（输入图像本身没有相机信息）。
 - `convergence` —— 屏幕平面深度（归一化 0=远，1=近）取主体（d>0.5）中位数，屏幕平面穿过主体，背景后退。
@@ -49,6 +49,7 @@
 | MoGe 3 vitl | `moge-3-vitl-*.pt` | 1.5 GB | 需 `moge` + `flex_gemm` |
 | MoGe 3 vitg | `moge-3-vitg-*.pt` | 5.0 GB | 需 `moge` + `flex_gemm` |
 | DA3Mono-Large | `da3mono-large-*.safetensors` | 1.3 GB | 需 `depth-anything-3` |
+| PXDepth Large | `pxdepth-*.pt` | 2.7 GB | 需 `pxdepth` + `utils3d` |
 
 缺失时节点报 `FileNotFoundError` 并指明 `models/depth` 路径。
 
@@ -57,6 +58,13 @@
 pip install --no-deps "git+https://github.com/ByteDance-Seed/depth-anything-3.git"
 ```
 需求 torch/torchvision、einops、omegaconf、addict、imageio、tqdm、safetensors、opencv。DA3 没有相机头，节点 focal 自动估计不可用。
+
+**PXDepth 依赖**（仓库未附 LICENSE，使用前请自行确认许可）：
+```bash
+pip install --no-deps "git+https://github.com/yuanzhy29/PXDepth.git"
+pip install --no-deps "git+https://github.com/EasternJournalist/utils3d.git@3fab839f0be9931dac7c8488eb0e1600c236e183"
+```
+需求 torch/einops/numpy；默认进 `models/depth/pxdepth-*.pt`。PXDepth 输出的是相对（affine-invariant）深度，不是度量，节点 focal 自动估计不可用。
 
 **MoGe 依赖**（MIT 许可）：
 ```bash

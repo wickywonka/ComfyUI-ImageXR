@@ -17,8 +17,8 @@
  *   系统参考空间原点漂移/重定位，屏幕也不会随之晃动；VR 模式退回到静态放置。
  * - 左眼图给左眼、右眼图给右眼：three 在 XR 下对每个 view 各渲染一次场景，
  *   material.onBeforeRender 收到的 camera 就是当前 view 相机，据此换纹理。
- * - 透视模式下屏幕边缘做软淡出（shader 世界空间圆角矩形 fade）：边缘透明渐变，
- *   让图片内容融入环境而非矩形卡片；淡出宽度为世界空间常量，不随缩放变化。
+ * - 屏幕边缘做软淡出（shader 世界空间圆角矩形 fade，透视与非透视模式都开）：边缘透明渐变，
+ *   让图片内容融入背景而非矩形卡片；淡出宽度为世界空间常量，不随缩放变化。
  * - 每个手柄一条激光射线延伸到按钮墙面，端点带圆点光标；射线打中任一按钮
  *   时光标与射线变红。注视点按（gaze）模式只显示中心圆点。
  * - 屏幕下方两个按钮：白色 PNG 图标（左：眼睛 = 切换透视；右：叉 = 退出 VR）。手柄扳机或注视点按
@@ -156,13 +156,12 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
     backdrop.material.needsUpdate = true;
   };
 
-  // 透视模式下把屏幕边缘做软淡出（圆角矩形 + 世界空间常宽渐变），让图片内容融入环境而非矩形卡片。
-  // 淡出宽度按屏幕世界尺寸常量计算（不随缩放变宽），否则缩放放大时边角会铺出一大片透明区域、
-  // 透露出透视下的真实世界。在 fragment 里用圆角矩形的径向距离做平滑步进，alpha 再乘进颜色。
+  // 把屏幕边缘做软淡出（圆角矩形 + 世界空间常宽渐变），让图片内容融入背景而非矩形卡片。
+  // 淡出宽度按屏幕世界尺寸常量计算（不随缩放变宽），否则缩放放大时边角会铺出一大片透明区域。
+  // 在 fragment 里用圆角矩形的径向距离做平滑步进，alpha 再乘进颜色。
   const FADE_WORLD_M = Math.min(screenW, screenH) * 0.08;
   const screenFade = { value: 1 };   // 当前缩放倍率，供世界空间淡出的平面尺寸换算
-  let currentFade = false;
-  const screenMat = new THREE.MeshBasicMaterial({ map: texL, transparent: false });
+  const screenMat = new THREE.MeshBasicMaterial({ map: texL, transparent: true });
   screenMat.onBeforeCompile = (shader) => {
     shader.uniforms.uScale = screenFade;
     shader.fragmentShader = "uniform float uScale;\n" + shader.fragmentShader.replace(
@@ -182,14 +181,7 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
     );
   };
 
-  const applyFade = () => {
-    screenMat.transparent = currentFade;
-    screenMat.needsUpdate = true;
-  };
-
-  currentFade = !!passthrough;
-  applyFade();
-  applyBackdrop(currentFade);
+  applyBackdrop(passthrough);
   const _headRight = new THREE.Vector3();
   const _off = new THREE.Vector3();
   screenMat.onBeforeRender = (xrRenderer, _scene, viewCamera) => {
@@ -319,8 +311,6 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
     }
     state.passthrough = !state.passthrough;
     preferredPassthrough = state.passthrough;
-    currentFade = state.passthrough;
-    applyFade();
     applyBackdrop(state.passthrough);
     renderer.setClearColor(0x000000, state.passthrough ? 0 : 1);
     if (state.passthrough) {

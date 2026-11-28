@@ -29,18 +29,52 @@ app.registerExtension({
       const img = document.createElement("img");
       img.alt = "stereo preview";
       img.style.cssText =
-        "width:100%;max-height:340px;object-fit:contain;background:#000;border-radius:4px;min-height:60px;";
+        "width:100%;height:auto;background:#000;border-radius:4px;display:none;";
+
+      // 空状态占位：未运行工作流（或加载失败）时展示，避免出现破图黑条
+      const placeholder = document.createElement("div");
+      placeholder.style.cssText =
+        "width:100%;min-height:140px;display:flex;align-items:center;justify-content:center;" +
+        "border:1px dashed #5a6270;border-radius:4px;color:#8a93a3;font-size:12px;" +
+        "font-family:monospace;text-align:center;padding:12px;box-sizing:border-box;";
+      placeholder.textContent = "Run the workflow to preview the stereo pair.";
 
       const info = document.createElement("div");
       info.style.cssText =
-        "font-size:11px;color:#9ab;min-height:14px;font-family:monospace;white-space:pre-wrap;";
-      info.textContent = "Run the workflow to preview the stereo pair.";
+        "font-size:11px;color:#9ab;min-height:14px;font-family:monospace;white-space:pre-wrap;display:none;";
+
+      const showPlaceholder = (text) => {
+        placeholder.textContent = text;
+        placeholder.style.display = "flex";
+        img.style.display = "none";
+        info.style.display = "none";
+        fitNode();
+      };
+
+      img.onload = () => {
+        img.style.display = "block";
+        placeholder.style.display = "none";
+        info.style.display = "block";
+        fitNode();
+      };
+      img.onerror = () => showPlaceholder("Run the workflow to preview the stereo pair.");
 
       container.appendChild(img);
+      container.appendChild(placeholder);
       container.appendChild(info);
+      // 根据内容（占位框 / 图像高度）调整节点高度，使预览区宽度随节点缩放，高度随图自然变化
+      const fitNode = () => {
+        requestAnimationFrame(() => {
+          const h = container.offsetHeight + 66; // + Web XR 按钮与上下留白
+          const w = node.size[0] || 720;
+          node.setSize([w, Math.max(h, 180)]);
+        });
+      };
+
       node.addDOMWidget("imagexr_preview", "IMAGEXR_PREVIEW", container, {
         getValue: () => "",
         setValue: () => {},
+        getMinHeight: () => container.offsetHeight || 150,
       });
 
       const vrButton = node.addWidget("button", "Web XR", null, async () => {
@@ -81,13 +115,15 @@ app.registerExtension({
         node.__stereoUrl = latestUrl("stereo.png");
         node.__leftUrl = latestUrl("left.png");
         node.__rightUrl = latestUrl("right.png");
+        placeholder.style.display = "none";
         img.src = node.__stereoUrl;
         if (message && message.status && message.status[0]) {
           info.textContent = message.status[0];
         }
       };
 
-      node.setSize([720, 460]);
+      node.setSize([720, 260]);
+      fitNode();
       return result;
     };
   },

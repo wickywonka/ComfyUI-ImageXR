@@ -52,9 +52,8 @@ def _smoothstep(x: torch.Tensor, e0: float, e1: float) -> torch.Tensor:
 def _depth_curve(z: torch.Tensor, curve: str) -> torch.Tensor:
     """Map metric depth to a source field with a chosen curve.
 
-    "linear" (default) keeps raw depth: larger = farther. "inverse" (1/z) and
-    "log" (-log z) both make larger = nearer, spreading the near/far
-    transition differently; inverse approximates true parallax.
+    "log" (default) and "inverse" (1/z) both make larger = nearer; "linear" (raw depth) keeps larger = farther.
+    Inverse approximates true parallax; log spreads the near/far transition more evenly.
     """
     if curve == "inverse":
         return 1.0 / z
@@ -63,7 +62,7 @@ def _depth_curve(z: torch.Tensor, curve: str) -> torch.Tensor:
     return z
 
 
-def _percentile_depth(z: torch.Tensor, curve: str = "linear") -> torch.Tensor:
+def _percentile_depth(z: torch.Tensor, curve: str = "log") -> torch.Tensor:
     """Normalize (clamped) metric depth to [0,1], 1=near 0=far, robust to sky.
 
     1%-98% percentile stretch over the whole image: flat scenes collapse to ~0.5
@@ -188,7 +187,7 @@ def _subject_median(d: torch.Tensor, fg: torch.Tensor | None = None) -> float:
 
 
 def auto_convergence(depth: torch.Tensor, max_depth_m: float, fg: torch.Tensor | None = None,
-                     depth_curve: str = "linear") -> float:
+                     depth_curve: str = "log") -> float:
     """Screen-plane depth (0=far, 1=near) derived from raw metric depth: the
     median normalized depth of the foreground region. Kept for callers/tests
     that need a convergence value from the un-enhanced depth; the synthesis
@@ -457,7 +456,7 @@ def synthesize_stereo(
     max_depth_m: float | None = None,
     fg: torch.Tensor | None = None,
     subject_enhance="low",
-    depth_curve="linear",
+    depth_curve="log",
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Warp one view into rectified left/right images from metric depth.
 
@@ -492,9 +491,8 @@ def synthesize_stereo(
             and the auto screen-plane estimation. None = whole image.
         subject_enhance: "low" / "medium" / "high" / "off" (legacy boolean True
             maps to "low", False to "off"). "off" skips both steps.
-        depth_curve: "linear" (default, raw metric depth) / "inverse" (1/z,
-            closest to real parallax) / "log" (-log z, more even near/far
-            balance). Applied at the percentile-normalization step.
+        depth_curve: "log" (default, -log z, more even near/far balance) / "inverse" (1/z,
+            closest to real parallax) / "linear" (raw metric depth). Applied at the percentile-normalization step.
 
     Returns (left, right, meta) where meta carries the convergence,
     max_depth_m, per-eye valid masks and the left/right consistency stats.

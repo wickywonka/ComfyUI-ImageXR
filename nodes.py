@@ -174,12 +174,12 @@ def _enhance_tier(subject_enhance):
     return subject_enhance_preset(subject_enhance)[0]
 
 
-def _synthesize_stereo(image, depth, mask, strength, subject_enhance, depth_curve="linear"):
+def _synthesize_stereo(image, depth, mask, strength, subject_enhance, depth_curve="log"):
     """Synthesize the side-by-side stereo pair from a metric depth map.
 
     image: (B, H, W, C) tensor (RGBA sources keep their alpha).
     depth: (H, W) float32 CPU tensor (inf for invalid pixels).
-    depth_curve: "linear" / "inverse" / "log" for the normalization step.
+    depth_curve: "log" (default) / "inverse" / "linear" for the normalization step.
     Returns (stereo (C, H, 2W) CPU tensor, meta dict with convergence/max_depth_m,
     the per-eye valid/disocclusion masks, consistency stats and the alpha_composite
     flag).
@@ -340,10 +340,11 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                             "low = subtle (default) / medium = stronger / high = max / off = skipped.",
                 ),
                 io.Combo.Input(
-                    "depth_curve", options=list(_CURVE_LABELS), default="linear",
-                    tooltip="Depth normalization curve: linear (default, raw metric depth) / "
-                            "inverse (1/z, closest to true parallax) / log (-log z, more even "
-                            "near/far balance). Applied at the percentile-normalization step.",
+                    "depth_curve", options=list(_CURVE_LABELS), default="log",
+                    tooltip="Depth normalization curve: log (default, -log z, more even near/far "
+                            "balance) / inverse (1/z, closest to true parallax) / linear (raw metric "
+                            "depth). Applied at the percentile-normalization step.",
+                    advanced=True,
                 ),
                 io.Mask.Input(
                     "mask", optional=True,
@@ -368,13 +369,13 @@ class ImageXR_DepthToStereo(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, depth, mask=None, strength=0.018, subject_enhance="low", depth_curve="linear"):
+    def fingerprint_inputs(cls, image, depth, mask=None, strength=0.018, subject_enhance="low", depth_curve="log"):
         # Connected inputs (image/depth/mask) are skipped by the framework;
         # only the widgets that change the render need to be fingerprinted.
         return [strength, _enhance_tier(subject_enhance), depth_curve]
 
     @classmethod
-    def execute(cls, image, depth, mask=None, strength=0.018, subject_enhance="low", depth_curve="linear") -> io.NodeOutput:
+    def execute(cls, image, depth, mask=None, strength=0.018, subject_enhance="low", depth_curve="log") -> io.NodeOutput:
         stereo, meta = _synthesize_stereo(image, depth, mask, strength, subject_enhance, depth_curve)
         status = f"strength {strength:.3f} · conv {meta['convergence']:.2f}(auto) · far {meta['max_depth_m']:.1f}m(auto)"
         tier = _enhance_tier(subject_enhance)
@@ -382,7 +383,7 @@ class ImageXR_DepthToStereo(io.ComfyNode):
             status += " · enhance:off"
         elif tier != "low":
             status += f" · enhance:{tier}"
-        if depth_curve != "linear":
+        if depth_curve != "log":
             status += f" · curve:{depth_curve}"
         if meta["alpha_composite"]:
             status += " · alpha"
@@ -433,10 +434,11 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                             "low = subtle (default) / medium = stronger / high = max / off = skipped.",
                 ),
                 io.Combo.Input(
-                    "depth_curve", options=list(_CURVE_LABELS), default="linear",
-                    tooltip="Depth normalization curve: linear (default, raw metric depth) / "
-                            "inverse (1/z, closest to true parallax) / log (-log z, more even "
-                            "near/far balance). Applied at the percentile-normalization step.",
+                    "depth_curve", options=list(_CURVE_LABELS), default="log",
+                    tooltip="Depth normalization curve: log (default, -log z, more even near/far "
+                            "balance) / inverse (1/z, closest to true parallax) / linear (raw metric "
+                            "depth). Applied at the percentile-normalization step.",
+                    advanced=True,
                 ),
                 io.Float.Input(
                     "pixels_mp", default=2.0, min=0.0, max=64.0, step=0.5,
@@ -467,7 +469,7 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, model, strength, subject_enhance, pixels_mp, mask=None, depth_curve="linear"):
+    def fingerprint_inputs(cls, image, model, strength, subject_enhance, pixels_mp, mask=None, depth_curve="log"):
         # The default signature only carries the model filename; track size/mtime
         # of the weight file (and the shared FOV checkpoint) so that replacing a
         # same-named file also invalidates the cache. The pixel budget must be
@@ -475,7 +477,7 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         return [*fingerprint_model_files(model), pixels_mp, _enhance_tier(subject_enhance), depth_curve]
 
     @classmethod
-    def execute(cls, image, model, strength, subject_enhance, pixels_mp, mask=None, depth_curve="linear") -> io.NodeOutput:
+    def execute(cls, image, model, strength, subject_enhance, pixels_mp, mask=None, depth_curve="log") -> io.NodeOutput:
         batch = image[:1]
         h, w = batch.shape[1], batch.shape[2]
         rgb = batch[0][..., :3].permute(2, 0, 1).float()
@@ -490,7 +492,7 @@ class ImageXR_MonoToStereo(io.ComfyNode):
             status += " · enhance:off"
         elif tier != "low":
             status += f" · enhance:{tier}"
-        if depth_curve != "linear":
+        if depth_curve != "log":
             status += f" · curve:{depth_curve}"
         if meta["alpha_composite"]:
             status += " · alpha"

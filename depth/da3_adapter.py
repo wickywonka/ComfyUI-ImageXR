@@ -73,6 +73,7 @@ class DA3Estimator(DepthEstimator):
             self._processor = InputProcessor()
         return self._processor
 
+    @torch.no_grad()
     def predict(self, image: torch.Tensor, f_px: Optional[float] = None) -> DepthResult:
         device = next(self.net.parameters()).device
         processor = self._get_processor()

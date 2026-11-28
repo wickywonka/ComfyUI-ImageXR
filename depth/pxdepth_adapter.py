@@ -67,6 +67,7 @@ class PXDepthEstimator(DepthEstimator):
         self.net = net
         logging.info("ImageXR: loaded PXDepth from %s", main_path)
 
+    @torch.no_grad()
     def predict(self, image: torch.Tensor, f_px: Optional[float] = None) -> DepthResult:
         device = next(self.net.parameters()).device
         h_in, w_in = image.shape[-2:]

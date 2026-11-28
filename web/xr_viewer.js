@@ -514,7 +514,7 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
           dragAnchor = { x: hitPoint.x - (dragX + gx), y: hitPoint.y - (dragY + groupY) };
         } else {
           dragX = THREE.MathUtils.clamp(hitPoint.x - dragAnchor.x - gx, -DRAG_LIMIT_X, DRAG_LIMIT_X);
-          dragY = THREE.MathUtils.clamp(hitPoint.y - dragAnchor.y - gy, -DRAG_LIMIT_Y, DRAG_LIMIT_Y);
+          dragY = THREE.MathUtils.clamp(hitPoint.y - dragAnchor.y - groupY, -DRAG_LIMIT_Y, DRAG_LIMIT_Y);
         }
       }
 

@@ -59,6 +59,10 @@ class PXDepthEstimator(DepthEstimator):
 
         device = mm.get_torch_device()
         net = net.to(device).eval()
+        # Encoder attention blocks arrive in fp32 from the caller, so the default
+        # MemEffAttention never crosses the fp16/bf16 flash-attn gate; this
+        # wrapper selects Flash-Attention from the linear-layer outputs instead.
+        net.enable_pytorch_native_sdpa()
 
         self.net = net
         logging.info("ImageXR: loaded PXDepth from %s", main_path)

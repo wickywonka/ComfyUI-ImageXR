@@ -13,6 +13,7 @@
  *   设备不支持 immersive-ar 时退化为 immersive-vr，透视开关置灰提示。
  * - 参考空间用 local（会话起始头位为原点），屏幕为空间锁定：固定在 local 参考空间
  *   后放置的虚拟屏幕，不跟随头部运动——头部转动/移动不改变屏幕的世界位置。
+ *   屏幕按「图片 1/4 处（从顶往下）对齐头显高度」定位：屏幕中心下移 screenH/4。
  *   AR 模式下通过 XR Anchors 进一步钉住屏幕：锚点始终固定在现实世界，即使
  *   系统参考空间原点漂移/重定位，屏幕也不会随之晃动；VR 模式退回到静态放置。
  * - 左眼图给左眼、右眼图给右眼：three 在 XR 下对每个 view 各渲染一次场景，
@@ -42,6 +43,7 @@ let active = null;
 let preferredPassthrough = false;   // 记住用户上次的透视偏好，节点按钮重进时沿用
 
 // 虚拟屏幕按「人像等值」恒定高度：人像 1.7m 站 1.5m 处，画面人物占高 90%
+// 屏幕定位：图片从顶往下 1/4 处对齐头显高度（屏幕中心下移 screenH/4）。
 // → 屏幕高 = 1.7 / 0.9 ≈ 1.89m。屏幕宽 = 1.89m × 实际宽高比，随图像自动换算。
 // 换算表（屏幕高 1.89m）：2:3≈1.26m、3:2≈2.83m、3:4≈1.42m、4:3≈2.52m、9:16≈1.06m、
 // 16:9≈3.36m、1:1≈1.89m、21:9≈4.41m、9:21≈0.81m。
@@ -403,6 +405,8 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
     const anchor = anchorPos(frame);
     const gx = anchor ? anchor.x : 0;
     const gy = anchor ? anchor.y : 0;
+    // 图片 1/4 处（从顶往下）对齐头显高度：屏幕组整体下移 screenH/4（头位为零点）
+    const groupY = gy - screenH / 4;
     const baseZ = anchor ? anchor.z : -distance;
     const planeZ = baseZ + moveOffset;
 
@@ -469,7 +473,7 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
       // （图片中心固定，无论从哪个角触发，四周向外或向内变化）
       if (triggerOn && hitPoint) {
         const localX = hitPoint.x - (dragX + gx);
-        const localY = hitPoint.y - (dragY + gy);
+        const localY = hitPoint.y - (dragY + groupY);
         if (!resizeCorner) {
           let bestCorner = null;
           let bestDist = Infinity;
@@ -479,7 +483,7 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
             if (d < CORNER_HIT_DIST && d < bestDist) { bestDist = d; bestCorner = j; }
           }
           if (bestCorner !== null) {
-            const centerX = dragX + gx, centerY = dragY + gy;
+            const centerX = dragX + gx, centerY = dragY + groupY;
             resizeCorner = {
               dirX: CORNERS[bestCorner].dirX,
               dirY: CORNERS[bestCorner].dirY,
@@ -498,7 +502,7 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
       if (squeezeOn && hitPoint && !resizeCorner) {
         if (!panDragging) {
           panDragging = true;
-          dragAnchor = { x: hitPoint.x - (dragX + gx), y: hitPoint.y - (dragY + gy) };
+          dragAnchor = { x: hitPoint.x - (dragX + gx), y: hitPoint.y - (dragY + groupY) };
         } else {
           dragX = THREE.MathUtils.clamp(hitPoint.x - dragAnchor.x - gx, -DRAG_LIMIT_X, DRAG_LIMIT_X);
           dragY = THREE.MathUtils.clamp(hitPoint.y - dragAnchor.y - gy, -DRAG_LIMIT_Y, DRAG_LIMIT_Y);
@@ -508,7 +512,7 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
       // 角点悬停高亮（光标变红 + 对应把手变红变大）
       if (hitPoint) {
         const localX2 = hitPoint.x - (dragX + gx);
-        const localY2 = hitPoint.y - (dragY + gy);
+        const localY2 = hitPoint.y - (dragY + groupY);
         for (let i = 0; i < CORNERS.length; i++) {
           const c = CORNERS[i];
           const d = Math.hypot(localX2 - c.dirX * curW / 2, localY2 - c.dirY * curH / 2);
@@ -518,9 +522,9 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
 
       // 射线延伸到屏幕平面，打中按钮变红
       const hitToggle = !!hitPoint && Math.abs(hitPoint.x - (dragX + gx + toggleX)) < BTN.w / 2 * 1.25 &&
-                        Math.abs(hitPoint.y - (dragY + gy + btnY)) < BTN.h / 2 * 1.6;
+                        Math.abs(hitPoint.y - (dragY + groupY + btnY)) < BTN.h / 2 * 1.6;
       const hitExit = !!hitPoint && Math.abs(hitPoint.x - (dragX + gx + exitX)) < BTN.w / 2 * 1.25 &&
-                      Math.abs(hitPoint.y - (dragY + gy + btnY)) < BTN.h / 2 * 1.6;
+                      Math.abs(hitPoint.y - (dragY + groupY + btnY)) < BTN.h / 2 * 1.6;
       toggleHover = toggleHover || hitToggle;
       exitHover = exitHover || hitExit;
       if (hitPoint === null) {
@@ -545,12 +549,12 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
       const selHit = screenHit(sel);
       if (selHit) {
         if (Math.abs(selHit.x - (dragX + gx + toggleX)) < BTN.w / 2 * 1.25 &&
-            Math.abs(selHit.y - (dragY + gy + btnY)) < BTN.h / 2 * 1.6) {
+            Math.abs(selHit.y - (dragY + groupY + btnY)) < BTN.h / 2 * 1.6) {
           togglePassthrough();
           return;
         }
         if (Math.abs(selHit.x - (dragX + gx + exitX)) < BTN.w / 2 * 1.25 &&
-            Math.abs(selHit.y - (dragY + gy + btnY)) < BTN.h / 2 * 1.6) {
+            Math.abs(selHit.y - (dragY + groupY + btnY)) < BTN.h / 2 * 1.6) {
           session.end().catch(() => {});
           return;
         }
@@ -593,7 +597,7 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
     }
 
     // 屏幕保持空间锁定：无锚点时固定在 local 参考空间；有锚点时跟随锚点
-    screenGroup.position.set(dragX + gx, dragY + gy, baseZ + moveOffset);
+    screenGroup.position.set(dragX + gx, dragY + groupY, baseZ + moveOffset);
     screenGroup.quaternion.identity();
 
     // 背景壳跟随头部：无论用户怎么走动，视野始终被 360° 黑底包住

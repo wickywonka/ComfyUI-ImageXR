@@ -4,6 +4,14 @@
 
 This project implements a mono-to-stereo pipeline: it produces metric depth from a monocular image using a depth estimation model, synthesizes corrected left/right eye images, and lets you view the result directly in a headset via WebXR. The entire flow runs inside ComfyUI.
 
+## Example workflow
+
+A ready-made workflow (depth estimation + stereo synthesis + VR viewer, with a depth preview):
+
+![Example workflow](assets/workflow-preview.png)
+
+- [workflows/ImageXR.json](workflows/ImageXR.json) — load it in ComfyUI (drag & drop or the node-template dialog)
+
 ## Nodes
 
 This custom node pack provides four nodes:

@@ -4,6 +4,14 @@
 
 本项目实现从单目图像到立体视觉的流程：基于深度估计模型得到度量深度，合成校正后的左右眼图像，并通过 WebXR 在头显中直接查看。整个流程运行于 ComfyUI 环境之中。
 
+## 示例工作流
+
+现成的示例工作流（深度估计 + 立体合成 + VR 查看器，含深度预览）：
+
+![示例工作流](assets/workflow-preview.png)
+
+- [workflows/ImageXR.json](workflows/ImageXR.json) —— 在 ComfyUI 中加载（拖拽或模板对话框）
+
 ## 节点
 
 本自定义节点提供四个节点：

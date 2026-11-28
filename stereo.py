@@ -14,11 +14,11 @@ def _smoothstep(x: torch.Tensor, e0: float, e1: float) -> torch.Tensor:
 def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
     """Normalize (clamped) metric depth to [0,1], 1=near 0=far, robust to sky.
 
-    2%-98% percentile stretch: flat scenes collapse to ~0.5 (no parallax),
+    1%-98% percentile stretch: flat scenes collapse to ~0.5 (no parallax),
     outliers/sky don't compress the subject.
     """
     flat = z.flatten()
-    lo, hi = torch.quantile(flat, torch.tensor([0.02, 0.98], device=flat.device))
+    lo, hi = torch.quantile(flat, torch.tensor([0.01, 0.98], device=flat.device))
     if hi - lo < 1e-4:
         return torch.full_like(z, 0.5)
     d = (hi - z) / (hi - lo)
@@ -26,14 +26,16 @@ def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
 
 
 def _local_subject_stretch(d: torch.Tensor, low_thresh: float = 0.5,
-                         out_lo: float = 0.5, out_hi: float = 1.0) -> torch.Tensor:
+                         out_lo: float = 0.25, out_hi: float = 1.0,
+                         gain: float = 1.75) -> torch.Tensor:
     """主体局部拉伸：近区域（normalized d > low_thresh）的深度梯度铺满
-    [out_lo, out_hi]，保持内部相对差距；背景保持原值。
+    [out_lo, out_hi]，并叠加以中位数为中心的增益曲线
+    t' = 0.5 + (t - 0.5) * gain，放大主体内部差距；背景保持原值。
 
-    全场景 percentile 把主体内部差距压成一小块（例如 frontal 人像主体差距
-    仅 ~0.4 个单位）— 这会让内部平移 < 1-2px，人脸看起来仍是平板。这里只
-    把主体自己的 5%-95% 范围铺到较高区间，间接把内部分差从强度上拉大。
-    必须在 bilateral 平滑之前调用，让边缘过渡顺滑自然。
+    frontal 人像主体的原始 normalized 差距很小（全景 percentile 会把整个
+    人体压进 ~0.1 个量级），内部平移不足 2px，人脸看起来仍是平板。这里先把
+    主体自己的 5%-95% 范围摊开到较宽的 [out_lo, out_hi]，再用增益曲线加强
+    中部斜率。必须在 bilateral 平滑之前调用，让边缘过渡顺滑自然。
     """
     mask = d > low_thresh
     if mask.sum().item() < 100:
@@ -43,8 +45,40 @@ def _local_subject_stretch(d: torch.Tensor, low_thresh: float = 0.5,
         return d
     out = d.clone()
     t = ((d[mask] - lo) / (hi - lo)).clamp(0.0, 1.0)
+    t = 0.5 + (t - 0.5) * gain
+    t = t.clamp(0.0, 1.0)
     out[mask] = out_lo + (out_hi - out_lo) * t
     return out
+
+
+def _frontal_bump(d: torch.Tensor, low_thresh: float = 0.5,
+                  amp: float = 0.55, cy_frac: float = 0.32,
+                  sigma_frac: float = 0.42, lo_ref: float = 0.25) -> torch.Tensor:
+    """frontal 人像凸起先验：在主体区域按椭圆高斯分布叠加一个向近端的 bump，
+    放大面部/胸口这一带的深度差（沿图像纵向居中 ~32% 处最高）。 bump 叠在内部
+    扩展值上（d - lo_ref），让内部下限不变、中部幅度增强，而不是整体平移。
+
+    属于 frontal 人像专用的几何先验——正面人像的原始 depth 梯度近似平坦，
+    只靠数据拉伸难以让人脸读出 3D。必须在 bilateral 平滑之前调用。
+    """
+    mask = d > low_thresh
+    if mask.sum().item() < 100:
+        return d
+    ys, xs = torch.nonzero(mask, as_tuple=True)
+    y0, y1 = ys.min(), ys.max()
+    x0, x1 = xs.min(), xs.max()
+    h = y1 - y0 + 1
+    w = x1 - x0 + 1
+    cy = y0 + cy_frac * h
+    cx = x0 + 0.5 * w
+    sy = sigma_frac * h
+    sx = sigma_frac * w
+    yy = torch.arange(d.shape[0], device=d.device, dtype=torch.float32).view(-1, 1)
+    xx = torch.arange(d.shape[1], device=d.device, dtype=torch.float32).view(1, -1)
+    bump = amp * torch.exp(-((xx - cx) ** 2 / (2 * sx ** 2) + (yy - cy) ** 2 / (2 * sy ** 2)))
+    out = d.clone()
+    out[mask] = d[mask] + (d[mask] - lo_ref) * bump[mask]
+    return out.clamp(0.0, 1.0)
 
 
 def auto_max_depth_m(depth: torch.Tensor) -> float:
@@ -238,7 +272,9 @@ def synthesize_stereo(
 
     Normalized-disparity model:
       - depth -> robust percentile [0,1] (1=near, 0=far)
-      - subject-local stretch (interior gradient spreads over [0.5, 1.0])
+      - subject-local stretch (interior gradient spreads over [0.25, 1.0],
+        plus a gain curve amplifying mid-range slope)
+      - frontal-portrait elliptical bump (face/chest relief)
       - asymmetric RGB-guided bilateral refine (background-only smoothing)
       - per-pixel shift = eye * 0.5 * strength * (d - convergence), solved
         occlusion-aware (nearest-depth crossing wins)
@@ -267,6 +303,7 @@ def synthesize_stereo(
 
     d = _percentile_depth(z)
     d = _local_subject_stretch(d)
+    d = _frontal_bump(d)
     d = _asym_bilateral(d, image)
     edgeW = _edge_fade(image.shape[-1], device)
 

@@ -234,6 +234,46 @@ def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
     return (u.view(1, -1).float() + best_t).clamp(0, w - 1)
 
 
+def _rgb_blur(t: torch.Tensor, sigma: float = 1.0, kernel_size: int = 3) -> torch.Tensor:
+    """Small per-channel Gaussian on (3, H, W)."""
+    r = kernel_size // 2
+    x = torch.arange(-r, r + 1, device=t.device, dtype=torch.float32)
+    k = torch.exp(-(x * x) / (2.0 * sigma * sigma))
+    k = k / k.sum()
+    kernel = k.view(1, 1, -1, 1) @ k.view(1, 1, 1, -1)      # (1,1,k,k)
+    ch = t.shape[0]
+    t4 = t.view(1, ch, *t.shape[1:])
+    padded = F.pad(t4, (r, r, r, r), mode="replicate")
+    weight = kernel.expand(ch, 1, -1, -1)
+    out = F.conv2d(padded, weight, groups=ch)
+    return out[0]
+
+
+def _edge_suppress(d: torch.Tensor, width: int = 5) -> torch.Tensor:
+    """Smooth 0..1 ramp that is high along hard depth boundaries and ~0 in
+    flat interiors. Applied to the parallax shift so the inverse gather never
+    crosses a silhouette: flat-interior parallax is kept, the edge band turns
+    rigid (protective zone) and no bright rim forms.
+
+    Edge strength = |dx| + |dy| gradient of the depth map, normalized against
+    its robust 90th percentile, then widened with a small Gaussian so the band
+    has a soft shoulder instead of a 1-px staircase.
+    """
+    gx = (d[:, 1:] - d[:, :-1]).abs()
+    gy = (d[1:, :] - d[:-1, :]).abs()
+    g = torch.zeros_like(d)
+    g[:, :-1] += gx
+    g[:, 1:] += gx
+    g[:-1, :] += gy
+    g[1:, :] += gy
+    nz = g[g > 1e-4]
+    if nz.numel() < 100:
+        return torch.zeros_like(d)
+    p90 = torch.quantile(nz, 0.90)
+    w = _smoothstep(g / max(p90, 1e-6), 0.35, 0.85)
+    return _gaussian_blur(w, sigma=2.0, kernel_size=width)
+
+
 def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
                conv: float, edgeW: torch.Tensor, chunk_rows: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Occlusion-aware inverse gather for both eyes, sharing the row-wise gathers.
@@ -249,6 +289,8 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
         chunk_rows = _chunk_rows(h, w)
     # Signed left-eye offset (eye_sign=-1); the right eye is its exact negation.
     a = 0.5 * strength * w * (d - conv) * edgeW.view(1, w)   # (H, W)
+    edge_w = _edge_suppress(d)
+    a = a * (1.0 - 0.9 * edge_w)
     reach = int(a.abs().max().item()) + 2
     T = 2 * reach + 1
 
@@ -283,6 +325,12 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
         grid = torch.stack([gx, gy], -1).unsqueeze(0)        # (1, H, W, 2)
         out = F.grid_sample(image.unsqueeze(0).float(), grid, mode="bilinear",
                             padding_mode="border", align_corners=True)[0]
+        # soft-edge the silhouette band: the rigid/tapered shift still leaves a
+        # 1-px staircase along the contour; blending a small blur into the band
+        # keeps the edge smooth without smearing interior detail.
+        blur = _rgb_blur(out, sigma=1.0, kernel_size=3)
+        w3 = edge_w.unsqueeze(0).expand(out.shape[0], -1, -1) * 0.75
+        out = out * (1.0 - w3) + blur * w3
         outs.append(out.clamp_(0.0, 1.0))
     return outs
 

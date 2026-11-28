@@ -113,6 +113,24 @@ def _chunk_rows(h: int, w: int, budget_pixels: int = 1 << 20, minimum: int = 16)
     return max(minimum, min(h, budget_pixels // max(w, 1)))
 
 
+def _gaussian_blur(d: torch.Tensor, sigma: float = 2.0, kernel_size: int = 5) -> torch.Tensor:
+    """5x5 Gaussian (σ=2 texels) over the bilateral depth.
+
+    A single-texel depth step on a drawn outline makes the gather warp alternate
+    between two source texels row by row, drawing comb teeth along every
+    silhouette. A short ramp removes the alternation; the smooth photographic
+    interior is essentially unchanged.
+    """
+    r = kernel_size // 2
+    x = torch.arange(-r, r + 1, device=d.device, dtype=torch.float32)
+    k = torch.exp(-(x * x) / (2.0 * sigma * sigma))
+    k = k / k.sum()
+    kernel = k.view(1, 1, -1, 1) @ k.view(1, 1, 1, -1)
+    padded = F.pad(d.view(1, 1, *d.shape), (r, r, r, r), mode="replicate")
+    out = F.conv2d(padded, kernel)
+    return out[0, 0]
+
+
 def _asym_bilateral(d: torch.Tensor, guide: torch.Tensor, sigma_r: float = 0.08,
                     chunk_rows: int | None = None) -> torch.Tensor:
     """Edge-preserving depth refine that only borrows from FARTHER neighbours.
@@ -276,6 +294,8 @@ def synthesize_stereo(
         plus a gain curve amplifying mid-range slope)
       - frontal-portrait elliptical bump (face/chest relief)
       - asymmetric RGB-guided bilateral refine (background-only smoothing)
+      - 5x5 Gaussian smoothing over the bilateral depth (σ=2 texels,
+        standalone pass — removes silhouette comb teeth)
       - per-pixel shift = eye * 0.5 * strength * (d - convergence), solved
         occlusion-aware (nearest-depth crossing wins)
 
@@ -305,6 +325,7 @@ def synthesize_stereo(
     d = _local_subject_stretch(d)
     d = _frontal_bump(d)
     d = _asym_bilateral(d, image)
+    d = _gaussian_blur(d)
     edgeW = _edge_fade(image.shape[-1], device)
 
     return _warp_eyes(image, d, strength, convergence, edgeW)

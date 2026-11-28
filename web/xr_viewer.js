@@ -11,7 +11,7 @@
  *   alpha-blend AR 下会强制清透明，setClearColor 无法关闭透视）：
  *   「切换透视」切换背景壳透明度、透明度与按钮文案，无需退出/重进会话；
  *   设备不支持 immersive-ar 时退化为 immersive-vr，透视开关置灰提示。
- * - 参考空间用 local-floor（会话起始地面为原点，y=0 即地面），屏幕为空间锁定：固定在 local-floor 参考空间
+ * - 参考空间用 local-floor（会话起始地面为原点，y=0 即地面），设备不支持时回退 local，屏幕为空间锁定：固定在参考空间
  *   后放置的虚拟屏幕，不跟随头部运动——头部转动/移动不改变屏幕的世界位置。
  *   横图屏幕按「图片 1/4 处（从顶往下）对齐头显高度」定位；竖图图片底边对齐地面（y=0），按钮移至图片上方。
  *   AR 模式下通过 XR Anchors 进一步钉住屏幕：锚点始终固定在现实世界，即使
@@ -116,7 +116,6 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
   // 透视模式必须清透明，否则挡住 passthrough 环境。
   renderer.setClearColor(0x000000, passthrough ? 0 : 1);
   renderer.xr.enabled = true;
-  renderer.xr.setReferenceSpaceType("local-floor");   // y=0 即地面
   // 禁止边缘分辨率降低（foveated rendering）：three 默认 foveation=1.0（最大）。
   renderer.xr.setFoveation(0);
   // 提高 eye buffer 分辨率：默认渲染 scale 1.0 = Quest 3 每眼 1680x1760；
@@ -127,6 +126,17 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
   // AR 模式下尝试启用 anchors：屏幕由锚定点钉在现实世界，跟着锚定点
   // 而不是原点重锚定的漂移。设备不支持时 session 照常建立，退回静态 placement。
   const session = await navigator.xr.requestSession(mode, { optionalFeatures: ["anchors"] });
+
+  // 探测设备支持的参考空间：local-floor 失败时回退到 local（y=0 为会话起点，非地面，
+  // 竖图底边贴地面的定位退化为横图式的头显高度定位）。
+  let refSpaceType = "local-floor";
+  try {
+    await session.requestReferenceSpace("local-floor");
+  } catch (e) {
+    refSpaceType = "local";
+    console.warn("[ImageXR] 设备不支持 local-floor，回退到 local 参考空间。");
+  }
+  renderer.xr.setReferenceSpaceType(refSpaceType);
 
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(70, 1, 0.05, 100);
@@ -405,7 +415,7 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
     const maxOffset = distance - MOVE_MIN_M;
     moveOffset = THREE.MathUtils.clamp(moveOffset + smoothStick * MOVE_SPEED * dt, minOffset, maxOffset);
 
-    // 记录首帧头位高度（local-floor 坐标下），无锚点时用于横图头显高度定位
+    // 记录首帧头位高度（参考空间坐标下），无锚点时用于横图头显高度定位
     if (headY0 === null) headY0 = renderer.xr.getCamera().position.y;
 
     // 创建/查询世界锚点（AR 模式 + 设备支持锚点时）：屏幕按锚点位置放置
@@ -414,8 +424,8 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
     const gx = anchor ? anchor.x : 0;
     const gy = anchor ? anchor.y : headY0;
     // 横图：图片 1/4 处（从顶往下）对齐头显高度，屏幕组整体下移 screenH/4；
-    // 竖图：图片底边对齐地面（地面即 y=0），屏幕中心位于 screenH/2。
-    const groupY = isPortrait ? screenH / 2 : gy - screenH / 4;
+    // 竖图（仅 local-floor，地面即 y=0）：图片底边对齐地面，屏幕中心位于 screenH/2。
+    const groupY = (isPortrait && refSpaceType === "local-floor") ? screenH / 2 : gy - screenH / 4;
     const baseZ = anchor ? anchor.z : -distance;
     const planeZ = baseZ + moveOffset;
 

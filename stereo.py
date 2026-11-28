@@ -49,7 +49,21 @@ def _smoothstep(x: torch.Tensor, e0: float, e1: float) -> torch.Tensor:
     return t * t * (3.0 - 2.0 * t)
 
 
-def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
+def _depth_curve(z: torch.Tensor, curve: str) -> torch.Tensor:
+    """Map metric depth to a source field with a chosen curve.
+
+    "linear" (default) keeps raw depth: larger = farther. "inverse" (1/z) and
+    "log" (-log z) both make larger = nearer, spreading the near/far
+    transition differently; inverse approximates true parallax.
+    """
+    if curve == "inverse":
+        return 1.0 / z
+    if curve == "log":
+        return -torch.log(z)
+    return z
+
+
+def _percentile_depth(z: torch.Tensor, curve: str = "linear") -> torch.Tensor:
     """Normalize (clamped) metric depth to [0,1], 1=near 0=far, robust to sky.
 
     1%-98% percentile stretch over the whole image: flat scenes collapse to ~0.5
@@ -57,11 +71,15 @@ def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
     global so the background keeps its own depth gradient; the subject's
     interior is strengthened by _local_subject_stretch instead.
     """
-    flat = z.flatten()
+    src = _depth_curve(z, curve)
+    flat = src.flatten()
     lo, hi = torch.quantile(flat, torch.tensor([0.01, 0.98], device=z.device))
     if hi - lo < 1e-4:
         return torch.full_like(z, 0.5)
-    d = (hi - z) / (hi - lo)
+    if curve == "linear":
+        d = (hi - src) / (hi - lo)        # larger src = farther
+    else:
+        d = (src - lo) / (hi - lo)        # larger src = nearer
     return d.clamp_(0.0, 1.0)
 
 
@@ -103,11 +121,14 @@ def _local_subject_stretch(d: torch.Tensor, fg: torch.Tensor | None = None, low_
 
 
 def _frontal_bump(d: torch.Tensor, fg: torch.Tensor | None = None, low_thresh: float = 0.5,
-                  amp: float = 0.30, cy_frac: float = 0.32,
-                  sigma_frac: float = 0.42, lo_ref: float = 0.35) -> torch.Tensor:
+                  amp: float = 0.30, sigma_frac: float = 0.42,
+                  lo_ref: float = 0.35) -> torch.Tensor:
     """frontal 人像凸起先验：在主体区域按椭圆高斯分布叠加一个向近端的 bump，
-    放大面部/胸口这一带的深度差（沿图像纵向居中 ~32% 处最高）。 bump 叠在内部
-    扩展值上（d - lo_ref），让内部下限不变、中部幅度增强，而不是整体平移。
+    放大面部/胸口这一带的深度差。bump 叠在内部扩展值上（d - lo_ref），让内部
+    下限不变、中部幅度增强，而不是整体平移。
+
+    横向中心取 depth 加权 mean x——当主体偏离画面中央时跟上主体近部，而不是
+    固定 bbox 中间；纵向保持固定的 [0.32h] 面胸带，不随主体重心漂到肚子附近。
 
     属于 frontal 人像专用的几何先验——正面人像的原始 depth 梯度近似平坦，
     只靠数据拉伸难以让人脸读出 3D。必须在 bilateral 平滑之前调用。
@@ -125,8 +146,13 @@ def _frontal_bump(d: torch.Tensor, fg: torch.Tensor | None = None, low_thresh: f
     # bump; skip it there rather than invent relief that is not there.
     if w > h * 1.1:
         return d
-    cy = y0 + cy_frac * h
-    cx = x0 + 0.5 * w
+    cy = float(y0 + 0.32 * h)
+    ws = d[mask].detach()
+    sum_w = ws.sum()
+    if sum_w > 0:
+        cx = float((ws * xs).sum() / sum_w)
+    else:
+        cx = (x0 + x1) * 0.5
     sy = sigma_frac * h
     sx = sigma_frac * w
     yy = torch.arange(d.shape[0], device=d.device, dtype=torch.float32).view(-1, 1)
@@ -154,17 +180,22 @@ def _subject_median(d: torch.Tensor, fg: torch.Tensor | None = None) -> float:
     subj = fg.bool() if fg is not None else (d > 0.5)
     if subj.sum().item() < 100:
         return float(torch.quantile(d.flatten(), 0.20))
-    return float(torch.quantile(d[subj], 0.50))
+    # Clamp to a sane ceiling: on saturated scenes the enhanced subject depth
+    # stacks at the top of the range (median -> 1.0), which would flatten the
+    # whole subject to a single plane at the max. The screen plane must stay
+    # inside the subject's sane depth band.
+    return min(float(torch.quantile(d[subj], 0.50)), 0.95)
 
 
-def auto_convergence(depth: torch.Tensor, max_depth_m: float, fg: torch.Tensor | None = None) -> float:
+def auto_convergence(depth: torch.Tensor, max_depth_m: float, fg: torch.Tensor | None = None,
+                     depth_curve: str = "linear") -> float:
     """Screen-plane depth (0=far, 1=near) derived from raw metric depth: the
     median normalized depth of the foreground region. Kept for callers/tests
     that need a convergence value from the un-enhanced depth; the synthesis
     pipeline computes convergence on the final, post-enhancement depth."""
     z = torch.where(torch.isfinite(depth), depth, torch.full_like(depth, max_depth_m))
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
-    d = _percentile_depth(z)
+    d = _percentile_depth(z, depth_curve)
     return _subject_median(d, fg)
 
 
@@ -316,7 +347,8 @@ def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
     best_t = torch.gather(root_t, 2, best.unsqueeze(-1)).squeeze(-1)
     has = score.max(-1).values > -1e8
     best_t = torch.where(has, best_t, torch.zeros_like(best_t))
-    return (u.view(1, -1).float() + best_t).clamp(0, w - 1)
+    picked_d = torch.gather(d_root, 2, best.unsqueeze(-1)).squeeze(-1)
+    return (u.view(1, -1).float() + best_t).clamp(0, w - 1), has, picked_d
 
 
 def _edge_suppress(d: torch.Tensor, width: int = 13) -> torch.Tensor:
@@ -347,7 +379,7 @@ def _edge_suppress(d: torch.Tensor, width: int = 13) -> torch.Tensor:
 
 def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
                conv: float, edgeW: torch.Tensor, chunk_rows: int | None = None,
-               edge_map: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+               edge_map: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Occlusion-aware inverse gather for both eyes, sharing the row-wise gathers.
 
     For each output column u, solve  e(t) = t + K*(d(u+t) - conv) = 0  over the
@@ -358,6 +390,11 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     edge_map (a 0..1 ramp, high along hard depth boundaries) is only an
     auxiliary stabiliser: it shrinks the shift near silhouettes so the crossing
     scan has less work to do.
+
+    Returns (left, right, masks) with masks = {"left_valid", "left_depth",
+    "right_valid", "right_depth"} — valid is True where a crossing was found,
+    depth is the picked source depth (nearer = 1). Pixels with no crossing are
+    the exposure band exposed behind the silhouette.
     """
     h, w = d.shape
     device = d.device
@@ -381,6 +418,10 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
 
     x_final_l = torch.empty(h, w, device=device)
     x_final_r = torch.empty(h, w, device=device)
+    valid_l = torch.zeros(h, w, device=device, dtype=torch.bool)
+    valid_r = torch.zeros(h, w, device=device, dtype=torch.bool)
+    depth_l = torch.zeros(h, w, device=device)
+    depth_r = torch.zeros(h, w, device=device)
     rows = torch.arange(h, device=device)
 
     for r0 in range(0, h, chunk_rows):
@@ -390,8 +431,8 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
         off_src = a_flat[gi]                                  # (hb, W, T)
         d_src = d_flat[gi]                                    # (hb, W, T)
 
-        x_final_l[r0:r1] = _scan_eye(off_src, d_src, t, reach, w, u)
-        x_final_r[r0:r1] = _scan_eye(-off_src, d_src, t, reach, w, u)
+        x_final_l[r0:r1], valid_l[r0:r1], depth_l[r0:r1] = _scan_eye(off_src, d_src, t, reach, w, u)
+        x_final_r[r0:r1], valid_r[r0:r1], depth_r[r0:r1] = _scan_eye(-off_src, d_src, t, reach, w, u)
 
     gy = (torch.arange(h, device=device, dtype=torch.float32).view(-1, 1).expand(h, w)
           * 2.0 / max(h - 1, 1)) - 1.0
@@ -403,7 +444,9 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
         out = F.grid_sample(image.unsqueeze(0).float(), grid, mode="bilinear",
                             padding_mode="border", align_corners=True)[0]
         outs.append(out.clamp_(0.0, 1.0))
-    return outs
+    masks = {"left_valid": valid_l, "left_depth": depth_l,
+             "right_valid": valid_r, "right_depth": depth_r}
+    return outs[0], outs[1], masks
 
 
 def synthesize_stereo(
@@ -414,6 +457,7 @@ def synthesize_stereo(
     max_depth_m: float | None = None,
     fg: torch.Tensor | None = None,
     subject_enhance="low",
+    depth_curve="linear",
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Warp one view into rectified left/right images from metric depth.
 
@@ -448,9 +492,12 @@ def synthesize_stereo(
             and the auto screen-plane estimation. None = whole image.
         subject_enhance: "low" / "medium" / "high" / "off" (legacy boolean True
             maps to "low", False to "off"). "off" skips both steps.
+        depth_curve: "linear" (default, raw metric depth) / "inverse" (1/z,
+            closest to real parallax) / "log" (-log z, more even near/far
+            balance). Applied at the percentile-normalization step.
 
-    Returns (left, right, meta) where meta carries the convergence and
-    max_depth_m actually used.
+    Returns (left, right, meta) where meta carries the convergence,
+    max_depth_m, per-eye valid masks and the left/right consistency stats.
     """
     if max_depth_m is None:
         max_depth_m = auto_max_depth_m(depth)
@@ -461,7 +508,7 @@ def synthesize_stereo(
     z = torch.where(torch.isfinite(z), z, torch.full_like(z, max_depth_m))
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
 
-    d = _percentile_depth(z)
+    d = _percentile_depth(z, depth_curve)
     preset = subject_enhance_preset(subject_enhance)[1]
     if preset is not None:
         d = _local_subject_stretch(d, fg=fg,
@@ -487,6 +534,32 @@ def synthesize_stereo(
     d = d - DEPTH_PUSH_BACK
     edgeW = _edge_fade(image.shape[-1], device)
 
-    left, right = _warp_eyes(image, d, strength, convergence, edgeW, edge_map=edge_map)
-    meta = {"convergence": convergence, "max_depth_m": max_depth_m}
+    left, right, masks = _warp_eyes(image, d, strength, convergence, edgeW, edge_map=edge_map)
+    # Left/right consistency: where both eyes found a crossing, compare the
+    # two picked source depths. Pixels where only one eye found one are the
+    # silhouette-sliver exposure band and are counted as gaps, not mismatch.
+    both_valid = masks["left_valid"] & masks["right_valid"]
+    depth_diff = (masks["left_depth"] - masks["right_depth"]).abs()
+    if both_valid.sum() > 0:
+        consistency_mean = float(depth_diff[both_valid].mean())
+        consistency_bad_pct = float((depth_diff[both_valid] > 0.3).float().mean() * 100.0)
+    else:
+        consistency_mean = 0.0
+        consistency_bad_pct = 100.0
+    hole = (~masks["left_valid"]) | (~masks["right_valid"])
+    meta = {
+        "convergence": convergence,
+        "max_depth_m": max_depth_m,
+        "depth_curve": depth_curve,
+        "left_valid": masks["left_valid"],
+        "left_depth": masks["left_depth"],
+        "right_valid": masks["right_valid"],
+        "right_depth": masks["right_depth"],
+        "disocclusion": hole,
+        "consistency": {
+            "mean": consistency_mean,
+            "bad_pct": consistency_bad_pct,
+            "hole_pct": float(hole.float().mean() * 100.0),
+        },
+    }
     return left, right, meta

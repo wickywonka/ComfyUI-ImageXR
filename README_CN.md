@@ -17,7 +17,7 @@
 本自定义节点提供四个节点：
 
 - **ImageXR Mono To Depth**：仅执行深度估计，输出 `depth` 与彩色预览图。只有这一步会调用深度模型。
-- **ImageXR Depth To Stereo**：仅执行视差合成，输出 `stereo`。修改 strength、subject_enhance 或 mask 时仅重跑此节点，不会再触发深度模型。
+- **ImageXR Depth To Stereo**：仅执行视差合成，输出 `stereo`（以及可选的 `disocclusion_mask` 输出 — 剪影背后两个眼睛都找不到有效来源的区域）。修改 strength、subject_enhance 或 mask 时仅重跑此节点，不会再触发深度模型。
 - **ImageXR Mono To Stereo**：上述两步的合并版本，输出与拆分节点一致。建议使用拆分节点。
 - **ImageXR VR Viewer**：必需的输出节点。预览并排立体图，将左右眼图像保存至 `output/imagexr/latest/`，并提供「Web XR」按钮。
 
@@ -34,6 +34,7 @@
 - **model**：深度模型权重。节点仅列出 `models/depth/` 目录中实际存在的文件；不提供默认选项。
 - **strength**（默认 0.018）：前景弹出幅度，取值约为 0.007（弱）/ 0.010（中）/ 0.018（强）。
 - **subject_enhance**（默认 `low`）：主体增强，三档加关闭 — 局部拉伸 + 前额凸起。`low` 温和（历史参数）、`medium` 更强、`high` 最强；`off` 跳过两个步骤，只保留归一化、双边滤波与高斯平滑。旧布尔值（`true`/`false`）仍被接受，对应 `low`/`off`。
+- **depth_curve**（默认 `linear`）：深度归一化曲线 — `linear`（原始度量深度）/ `inverse`（1/z，更接近真实视差）/ `log`（-log z，近远更平衡）。在百分位归一化阶段应用；主体拉伸与凸起按曲线后深度继续执行。
 - **pixels_mp**（默认 2.0，0 表示不缩放）：深度估计阶段的工作分辨率预算，单位为百万像素。图片缩放至该预算后用于测深度，立体渲染仍使用原始尺寸。
 
 ## 深度模型

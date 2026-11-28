@@ -147,18 +147,42 @@ def _estimate_depth(rgb: torch.Tensor, model: str, pixels_mp: float):
     return depth, result.focallength_px
 
 
+_CURVE_LABELS = ("linear", "inverse", "log")
+
+
+def _status_extra(meta):
+    """Compact consistency/hole note for the status line and the optional mask."""
+    c = meta.get("consistency")
+    if not c:
+        return ""
+    note = f" · align {c['mean']:.2f}/{c['bad_pct']:.1f}%"
+    if c["hole_pct"] > 1.0:
+        note += f" · hole {c['hole_pct']:.1f}%"
+    return note
+
+
+def _disocclusion_mask(meta):
+    """(1, H, W) float mask: 1.0 = exposed region behind the silhouette."""
+    hole = meta.get("disocclusion")
+    if hole is None:
+        return None
+    return hole.float().unsqueeze(0)
+
+
 def _enhance_tier(subject_enhance):
     """Normalized "low"/"medium"/"high"/"off" — the fingerprint/status-line value."""
     return subject_enhance_preset(subject_enhance)[0]
 
 
-def _synthesize_stereo(image, depth, mask, strength, subject_enhance):
+def _synthesize_stereo(image, depth, mask, strength, subject_enhance, depth_curve="linear"):
     """Synthesize the side-by-side stereo pair from a metric depth map.
 
     image: (B, H, W, C) tensor (RGBA sources keep their alpha).
     depth: (H, W) float32 CPU tensor (inf for invalid pixels).
-    Returns (stereo (C, H, 2W) CPU tensor, meta dict with convergence/max_depth_m
-    and the alpha_composite flag).
+    depth_curve: "linear" / "inverse" / "log" for the normalization step.
+    Returns (stereo (C, H, 2W) CPU tensor, meta dict with convergence/max_depth_m,
+    the per-eye valid/disocclusion masks, consistency stats and the alpha_composite
+    flag).
     """
     batch = image[:1]
     h, w = batch.shape[1], batch.shape[2]
@@ -193,13 +217,13 @@ def _synthesize_stereo(image, depth, mask, strength, subject_enhance):
         left, right, meta = synthesize_stereo(
             rgb.to(device), depth.to(device), strength, None, max_depth_m,
             fg=fg.to(device) if fg is not None else None,
-            subject_enhance=subject_enhance,
+            subject_enhance=subject_enhance, depth_curve=depth_curve,
         )
         left, right = left.cpu(), right.cpu()
     else:
         left, right, meta = synthesize_stereo(
             rgb, depth, strength, None, max_depth_m, fg=fg,
-            subject_enhance=subject_enhance,
+            subject_enhance=subject_enhance, depth_curve=depth_curve,
         )
     if alpha_composite:
         alpha = fg_src.unsqueeze(0)  # (1, H, W)
@@ -315,6 +339,12 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                             "and gain curve) plus the frontal forehead bump (elliptical Gaussian bump). "
                             "low = subtle (default) / medium = stronger / high = max / off = skipped.",
                 ),
+                io.Combo.Input(
+                    "depth_curve", options=list(_CURVE_LABELS), default="linear",
+                    tooltip="Depth normalization curve: linear (default, raw metric depth) / "
+                            "inverse (1/z, closest to true parallax) / log (-log z, more even "
+                            "near/far balance). Applied at the percentile-normalization step.",
+                ),
                 io.Mask.Input(
                     "mask", optional=True,
                     tooltip="Subject mask (white = subject). When provided, subject stretching / frontal "
@@ -329,29 +359,37 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                     "stereo",
                     tooltip="Side-by-side left/right pair. Connect to ImageXR VR Viewer.",
                 ),
+                io.Mask.Output(
+                    "disocclusion_mask",
+                    tooltip="Exposed band behind the silhouette: 1.0 = no valid source found "
+                            "(nothing to sample; e.g. for background fill).",
+                ),
             ],
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, depth, mask=None, strength=0.018, subject_enhance="low"):
+    def fingerprint_inputs(cls, image, depth, mask=None, strength=0.018, subject_enhance="low", depth_curve="linear"):
         # Connected inputs (image/depth/mask) are skipped by the framework;
         # only the widgets that change the render need to be fingerprinted.
-        return [strength, _enhance_tier(subject_enhance)]
+        return [strength, _enhance_tier(subject_enhance), depth_curve]
 
     @classmethod
-    def execute(cls, image, depth, mask=None, strength=0.018, subject_enhance="low") -> io.NodeOutput:
-        stereo, meta = _synthesize_stereo(image, depth, mask, strength, subject_enhance)
+    def execute(cls, image, depth, mask=None, strength=0.018, subject_enhance="low", depth_curve="linear") -> io.NodeOutput:
+        stereo, meta = _synthesize_stereo(image, depth, mask, strength, subject_enhance, depth_curve)
         status = f"strength {strength:.3f} · conv {meta['convergence']:.2f}(auto) · far {meta['max_depth_m']:.1f}m(auto)"
         tier = _enhance_tier(subject_enhance)
         if tier == "off":
             status += " · enhance:off"
         elif tier != "low":
             status += f" · enhance:{tier}"
+        if depth_curve != "linear":
+            status += f" · curve:{depth_curve}"
         if meta["alpha_composite"]:
             status += " · alpha"
+        mask_out = _disocclusion_mask(meta)
         return io.NodeOutput(
-            _img(stereo),
-            ui=ui.PreviewText(status),
+            _img(stereo), mask_out,
+            ui=ui.PreviewText(status + _status_extra(meta)),
         )
 
 
@@ -394,6 +432,12 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                             "and gain curve) plus the frontal forehead bump (elliptical Gaussian bump). "
                             "low = subtle (default) / medium = stronger / high = max / off = skipped.",
                 ),
+                io.Combo.Input(
+                    "depth_curve", options=list(_CURVE_LABELS), default="linear",
+                    tooltip="Depth normalization curve: linear (default, raw metric depth) / "
+                            "inverse (1/z, closest to true parallax) / log (-log z, more even "
+                            "near/far balance). Applied at the percentile-normalization step.",
+                ),
                 io.Float.Input(
                     "pixels_mp", default=2.0, min=0.0, max=64.0, step=0.5,
                     tooltip="Working resolution budget for the depth estimation stage, in millions of pixels "
@@ -423,20 +467,20 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, model, strength, subject_enhance, pixels_mp, mask=None):
+    def fingerprint_inputs(cls, image, model, strength, subject_enhance, pixels_mp, mask=None, depth_curve="linear"):
         # The default signature only carries the model filename; track size/mtime
         # of the weight file (and the shared FOV checkpoint) so that replacing a
         # same-named file also invalidates the cache. The pixel budget must be
         # part of the fingerprint or changing it leaves stale results.
-        return [*fingerprint_model_files(model), pixels_mp, _enhance_tier(subject_enhance)]
+        return [*fingerprint_model_files(model), pixels_mp, _enhance_tier(subject_enhance), depth_curve]
 
     @classmethod
-    def execute(cls, image, model, strength, subject_enhance, pixels_mp, mask=None) -> io.NodeOutput:
+    def execute(cls, image, model, strength, subject_enhance, pixels_mp, mask=None, depth_curve="linear") -> io.NodeOutput:
         batch = image[:1]
         h, w = batch.shape[1], batch.shape[2]
         rgb = batch[0][..., :3].permute(2, 0, 1).float()
         depth, focal = _estimate_depth(rgb, model, pixels_mp)
-        stereo, meta = _synthesize_stereo(batch, depth, mask, strength, subject_enhance)
+        stereo, meta = _synthesize_stereo(batch, depth, mask, strength, subject_enhance, depth_curve)
         depth_img = _depth_preview(depth)
 
         focal_txt = f"f={focal:.0f}px" if focal else "f=—"
@@ -446,11 +490,13 @@ class ImageXR_MonoToStereo(io.ComfyNode):
             status += " · enhance:off"
         elif tier != "low":
             status += f" · enhance:{tier}"
+        if depth_curve != "linear":
+            status += f" · curve:{depth_curve}"
         if meta["alpha_composite"]:
             status += " · alpha"
         return io.NodeOutput(
             _img(stereo), _img(depth_img),
-            ui=ui.PreviewText(status),
+            ui=ui.PreviewText(status + _status_extra(meta)),
         )
 
 

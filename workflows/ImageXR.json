@@ -99,11 +99,11 @@
       },
       "widgets_values": [
         0.018,
-        true
+        "low"
       ],
       "widgets_values_named": {
         "strength": 0.018,
-        "subject_enhance": true
+        "subject_enhance": "low"
       }
     },
     {

@@ -11,7 +11,10 @@ import folder_paths
 from comfy import model_management as mm
 
 from .depth import create_estimator, fingerprint_model_files, list_model_files
-from .stereo import synthesize_stereo, auto_convergence, auto_max_depth_m
+from .stereo import (
+    synthesize_stereo, auto_convergence, auto_max_depth_m, subject_enhance_preset,
+    SUBJECT_ENHANCE_TIERS,
+)
 
 LATEST_DIR = os.path.join("imagexr", "latest")
 
@@ -142,6 +145,11 @@ def _estimate_depth(rgb: torch.Tensor, model: str, pixels_mp: float):
         )[0, 0]
         depth = torch.where(fin_up > 0.5, depth, torch.tensor(float("inf")))
     return depth, result.focallength_px
+
+
+def _enhance_tier(subject_enhance):
+    """Normalized "low"/"medium"/"high"/"off" — the fingerprint/status-line value."""
+    return subject_enhance_preset(subject_enhance)[0]
 
 
 def _synthesize_stereo(image, depth, mask, strength, subject_enhance):
@@ -307,11 +315,11 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                     tooltip="Max disparity as a fraction of image width. "
                             "0.007 weak / 0.010 mid / 0.018 strong.",
                 ),
-                io.Boolean.Input(
-                    "subject_enhance", default=True,
+                io.Combo.Input(
+                    "subject_enhance", options=list(SUBJECT_ENHANCE_TIERS), default="low",
                     tooltip="Subject enhancement: local stretching (near-region depth-gradient fill "
                             "and gain curve) plus the frontal forehead bump (elliptical Gaussian bump). "
-                            "When off, both steps are skipped.",
+                            "low = subtle (default) / medium = stronger / high = max / off = skipped.",
                 ),
                 io.Mask.Input(
                     "mask", optional=True,
@@ -331,17 +339,20 @@ class ImageXR_DepthToStereo(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, depth, mask=None, strength=0.018, subject_enhance=True):
+    def fingerprint_inputs(cls, image, depth, mask=None, strength=0.018, subject_enhance="low"):
         # Connected inputs (image/depth/mask) are skipped by the framework;
         # only the widgets that change the render need to be fingerprinted.
-        return [strength, subject_enhance]
+        return [strength, _enhance_tier(subject_enhance)]
 
     @classmethod
-    def execute(cls, image, depth, mask=None, strength=0.018, subject_enhance=True) -> io.NodeOutput:
+    def execute(cls, image, depth, mask=None, strength=0.018, subject_enhance="low") -> io.NodeOutput:
         stereo, meta = _synthesize_stereo(image, depth, mask, strength, subject_enhance)
         status = f"strength {strength:.3f} · conv {meta['convergence']:.2f}(auto) · far {meta['max_depth_m']:.1f}m(auto)"
-        if not subject_enhance:
+        tier = _enhance_tier(subject_enhance)
+        if tier == "off":
             status += " · enhance:off"
+        elif tier != "low":
+            status += f" · enhance:{tier}"
         if meta["alpha_composite"]:
             status += " · alpha"
         return io.NodeOutput(
@@ -383,11 +394,11 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                     tooltip="Max disparity as a fraction of image width. "
                             "0.007 weak / 0.010 mid / 0.018 strong.",
                 ),
-                io.Boolean.Input(
-                    "subject_enhance", default=True,
+                io.Combo.Input(
+                    "subject_enhance", options=list(SUBJECT_ENHANCE_TIERS), default="low",
                     tooltip="Subject enhancement: local stretching (near-region depth-gradient fill "
                             "and gain curve) plus the frontal forehead bump (elliptical Gaussian bump). "
-                            "When off, both steps are skipped.",
+                            "low = subtle (default) / medium = stronger / high = max / off = skipped.",
                 ),
                 io.Float.Input(
                     "pixels_mp", default=2.0, min=0.0, max=64.0, step=0.5,
@@ -423,7 +434,7 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         # of the weight file (and the shared FOV checkpoint) so that replacing a
         # same-named file also invalidates the cache. The pixel budget must be
         # part of the fingerprint or changing it leaves stale results.
-        return [*fingerprint_model_files(model), pixels_mp, subject_enhance]
+        return [*fingerprint_model_files(model), pixels_mp, _enhance_tier(subject_enhance)]
 
     @classmethod
     def execute(cls, image, model, strength, subject_enhance, pixels_mp, mask=None) -> io.NodeOutput:
@@ -436,8 +447,11 @@ class ImageXR_MonoToStereo(io.ComfyNode):
 
         focal_txt = f"f={focal:.0f}px" if focal else "f=—"
         status = f"{model} · {w}x{h} · {focal_txt} · strength {strength:.3f} · conv {meta['convergence']:.2f}(auto) · far {meta['max_depth_m']:.1f}m(auto)"
-        if not subject_enhance:
+        tier = _enhance_tier(subject_enhance)
+        if tier == "off":
             status += " · enhance:off"
+        elif tier != "low":
+            status += f" · enhance:{tier}"
         if meta["alpha_composite"]:
             status += " · alpha"
         return io.NodeOutput(

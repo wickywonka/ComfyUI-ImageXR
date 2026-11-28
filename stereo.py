@@ -11,6 +11,39 @@ MIN_DEPTH_M = 0.02
 DEPTH_PUSH_BACK = 0.15
 
 
+# 主体增强档位：low 为当前（历史）参数。medium/high 按档位递增增益。
+SUBJECT_ENHANCE_PRESETS = {
+    "low":    {"stretch_out_lo": 0.35, "stretch_out_hi": 1.0, "stretch_gain": 1.40,
+               "bump_amp": 0.30, "bump_lo_ref": 0.35},
+    "medium": {"stretch_out_lo": 0.30, "stretch_out_hi": 1.0, "stretch_gain": 1.75,
+               "bump_amp": 0.40, "bump_lo_ref": 0.30},
+    "high":   {"stretch_out_lo": 0.25, "stretch_out_hi": 1.0, "stretch_gain": 2.00,
+               "bump_amp": 0.50, "bump_lo_ref": 0.28},
+}
+SUBJECT_ENHANCE_TIERS = ("low", "medium", "high", "off")
+
+
+def subject_enhance_preset(value):
+    """Normalize a subject-enhancement setting to (tier, preset-dict).
+
+    Accepts "low"/"medium"/"high"/"off" and the legacy boolean (True -> "low",
+    False -> "off"). Returns ("low"|"medium"|"high"|"off", preset-dict|None);
+    the preset is None when the tier is off. Unknown values fall back to "low"
+    so a hand-edited workflow still renders.
+    """
+    if isinstance(value, bool):
+        tier = "low" if value else "off"
+    else:
+        v = str(value).strip().lower()
+        if v in ("off", "false", "0", "no", "none"):
+            tier = "off"
+        elif v in SUBJECT_ENHANCE_PRESETS:
+            tier = v
+        else:
+            tier = "low"
+    return tier, (SUBJECT_ENHANCE_PRESETS[tier] if tier != "off" else None)
+
+
 def _smoothstep(x: torch.Tensor, e0: float, e1: float) -> torch.Tensor:
     t = ((x - e0) / max(e1 - e0, 1e-8)).clamp(0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
@@ -342,16 +375,16 @@ def synthesize_stereo(
     convergence: float | None = None,
     max_depth_m: float | None = None,
     fg: torch.Tensor | None = None,
-    subject_enhance: bool = True,
+    subject_enhance="low",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Warp one view into rectified left/right images from metric depth.
 
     Normalized-disparity model:
       - depth -> robust percentile [0,1] (1=near, 0=far)
-      - subject-local stretch (interior gradient spreads over [0.35, 1.0],
+      - subject-local stretch (interior gradient spreads over [lo, 1.0],
         plus a gain curve amplifying mid-range slope)
       - frontal-portrait elliptical bump (face/chest relief)
-      (the two subject-enhancement steps, skipped when subject_enhance=False)
+      (the two subject-enhancement steps, skipped when subject_enhance is off)
       - asymmetric RGB-guided bilateral refine (background-only smoothing)
       - 5x5 Gaussian smoothing over the bilateral depth (σ=2 texels,
         standalone pass — removes silhouette comb teeth)
@@ -371,8 +404,8 @@ def synthesize_stereo(
         fg: optional foreground mask (H, W), bool/float; the subject region for
             depth normalization, subject stretch, frontal bump and convergence
             estimation. None = whole image.
-        subject_enhance: apply the subject-enhancement stage (local subject
-            stretch + frontal-portrait bump). False skips both steps.
+        subject_enhance: "low" / "medium" / "high" / "off" (legacy boolean True
+            maps to "low", False to "off"). "off" skips both steps.
     """
     if max_depth_m is None:
         max_depth_m = auto_max_depth_m(depth)
@@ -386,9 +419,12 @@ def synthesize_stereo(
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
 
     d = _percentile_depth(z)
-    if subject_enhance:
-        d = _local_subject_stretch(d, fg=fg)
-        d = _frontal_bump(d, fg=fg)
+    preset = subject_enhance_preset(subject_enhance)[1]
+    if preset is not None:
+        d = _local_subject_stretch(d, fg=fg,
+                                   out_lo=preset["stretch_out_lo"], out_hi=preset["stretch_out_hi"],
+                                   gain=preset["stretch_gain"])
+        d = _frontal_bump(d, fg=fg, amp=preset["bump_amp"], lo_ref=preset["bump_lo_ref"])
     d = d - DEPTH_PUSH_BACK
     d = _asym_bilateral(d, image)
     d = _gaussian_blur(d)

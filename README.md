@@ -33,7 +33,7 @@ When both are connected, the mask takes priority, and the output is RGB.
 
 - **model**: depth model weights. The node only lists files that actually exist in the `models/depth/` directory; no default option is provided.
 - **strength** (default 0.018): foreground pop-out magnitude, roughly 0.007 (weak) / 0.010 (medium) / 0.018 (strong).
-- **subject_enhance** (default on): subject enhancement, containing two steps — local stretching and forehead bump. When disabled, only normalization, bilateral filtering, and Gaussian smoothing are kept.
+- **subject_enhance** (default `low`): subject enhancement, a 3-tier switch with `off` — local stretching plus forehead bump. `low` is subtle (the historical parameters), `medium` stronger, `high` maximal. `off` skips both steps and keeps only normalization, bilateral filtering, and Gaussian smoothing. Legacy boolean values (`true`/`false`) are still accepted and map to `low`/`off`.
 - **pixels_mp** (default 2.0, 0 means no scaling): the working resolution budget (in megapixels) for the depth estimation stage. The image is scaled to this budget before depth estimation; stereo rendering still uses the original size.
 
 ## Depth models

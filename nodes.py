@@ -102,7 +102,9 @@ def _model_combo():
     return [
         io.Combo.Input(
             "model", options=files,
-            tooltip="Depth model weight file in models/depth (Depth Pro 2, MoGe, DA3 or PXDepth). "
+            tooltip="models/depth 目录下的深度模型权重文件（Depth Pro 2 / MoGe / DA3 / PXDepth）。"
+                    "仅列出实际存在的文件；把新 .pt 文件放入该目录并重启 ComfyUI。\n"
+                    "Depth model weight file in models/depth (Depth Pro 2, MoGe, DA3 or PXDepth). "
                     "Only files actually present are listed; put new .pt files there "
                     "and restart ComfyUI.",
         )
@@ -223,18 +225,23 @@ class ImageXR_MonoToDepth(io.ComfyNode):
             category="image/3d",
             search_aliases=["depth", "mono depth", "imagexr"],
             description=(
+                "从单张图片估计度量深度（Depth Pro 2 / MoGe / DA3 / PXDepth）。深度输出连接 "
+                "ImageXR Depth To Stereo 做立体合成——模型只在此节点调用，下游调整视差参数不会重新运行它。\n"
                 "Estimates metric depth from a single image (Depth Pro 2 / MoGe / "
                 "DA3 / PXDepth). Connect the depth output to ImageXR Depth To Stereo "
                 "for the stereo synthesis — the model is only invoked here, so "
                 "changing parallax parameters downstream does not re-run it."
             ),
             inputs=[
-                io.Image.Input("image", tooltip="Source image; the first one of the batch is used. "
+                io.Image.Input("image", tooltip="源图像；批量时取第一张。仅使用 RGB 内容。\n"
+                                                "Source image; the first one of the batch is used. "
                                                 "Only the RGB content is used."),
                 *_model_combo(),
                 io.Float.Input(
                     "pixels_mp", default=2.0, min=0.0, max=64.0, step=0.5,
-                    tooltip="Working resolution budget for the depth estimation stage, in millions of pixels "
+                    tooltip="深度估计阶段的工作分辨率预算，单位百万像素（如 1.5 = 1.5 MP）。图像缩放至该预算后用于测深度，"
+                            "立体渲染仍使用原始尺寸。0 = 不缩放（原生分辨率）。\n"
+                            "Working resolution budget for the depth estimation stage, in millions of pixels "
                             "(e.g. 1.5 = 1.5 MP). The image is downscaled to this area and only the depth is taken from "
                             "the downscaled image; stereo parallax still uses the original resolution. 0 = native "
                             "resolution (unchanged behavior).",
@@ -243,13 +250,15 @@ class ImageXR_MonoToDepth(io.ComfyNode):
             outputs=[
                 DepthSocket.Output(
                     "depth",
-                    tooltip="Metric depth payload (H, W) float32, inf for invalid pixels. "
+                    tooltip="度量深度数据（H, W）float32，无效像素为 inf。连接 ImageXR Depth To Stereo。\n"
+                            "Metric depth payload (H, W) float32, inf for invalid pixels. "
                             "Feed into ImageXR Depth To Stereo.",
                 ),
                 io.Image.Output(
                     "depth_preview",
                     display_name="Depth Preview",
-                    tooltip="Color preview: hot = near, cool = far, black = invalid.",
+                    tooltip="彩色预览：热色 = 近，冷色 = 远，黑色 = 无效。\n"
+                            "Color preview: hot = near, cool = far, black = invalid.",
                 ),
             ],
         )
@@ -289,6 +298,10 @@ class ImageXR_DepthToStereo(io.ComfyNode):
             category="image/3d",
             search_aliases=["stereo", "parallax", "webxr", "imagexr"],
             description=(
+                "从 ImageXR Mono To Depth 估计的度量深度图合成校正后的左右眼图像。修改 strength / "
+                "subject_enhance / mask 不会重新运行深度模型。stereo 输出连接 ImageXR VR Viewer "
+                "（必需的输出节点）预览并进入头显 WebXR。传入 RGBA 图像保留透明度（透视模式下主体悬浮）；"
+                "或传入主体掩码保留背景、让人物更立体。\n"
                 "Synthesizes the rectified left/right pair from a metric depth map "
                 "estimated by ImageXR Mono To Depth. Changing strength / "
                 "subject_enhance / mask here does NOT re-run the depth model. "
@@ -299,30 +312,43 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                 "make the person more 3D."
             ),
             inputs=[
-                io.Image.Input("image", tooltip="Source image; the first one of the batch is used. "
+                io.Image.Input("image", tooltip="源图像；批量时取第一张。RGBA 图像保留透明度；"
+                                                "否则请传入主体 mask。\n"
+                                                "Source image; the first one of the batch is used. "
                                                 "RGBA images are kept as-is; otherwise pass a mask input."),
-                DepthSocket.Input("depth", tooltip="Metric depth payload from ImageXR Mono To Depth."),
+                DepthSocket.Input("depth", tooltip="来自 ImageXR Mono To Depth 的度量深度数据。\n"
+                                                    "Metric depth payload from ImageXR Mono To Depth."),
                 io.Float.Input(
                     "strength", default=0.018, min=0.002, max=0.030, step=0.001,
-                    tooltip="Max disparity as a fraction of image width. "
+                    tooltip="最大视差，以图像宽度的比例表示。0.007 弱 / 0.010 中 / 0.018 强。\n"
+                            "Max disparity as a fraction of image width. "
                             "0.007 weak / 0.010 mid / 0.018 strong.",
                 ),
                 io.Boolean.Input(
                     "subject_enhance", default=True,
                     tooltip="主体增强：主体局部拉伸（近区域深度梯度铺满 + 增益曲线）与 "
-                            "frontal 前额凸起（椭圆高斯 bump）。关闭后跳过这两个步骤。",
+                            "frontal 前额凸起（椭圆高斯 bump）。关闭后跳过这两个步骤。\n"
+                            "Subject enhancement: local stretching (near-region depth-gradient fill "
+                            "and gain curve) plus the frontal forehead bump (elliptical Gaussian bump). "
+                            "When off, both steps are skipped.",
                 ),
                 io.Mask.Input(
                     "mask", optional=True,
                     tooltip="主体区域掩码（白色 = 主体）。提供后主体拉伸/前额凸起/收敛平面估计"
-                            "都只在主体区域内进行，让人物更立体；主体增强开关关闭时 mask 只影响收敛平面估计；"
-                            "输出保持 RGB，背景保留。需要透明背景时直接传入 RGBA 图像。",
+                            "都只在主体区域内进行，让人物更立体；主体增强关闭时 mask 只影响收敛平面估计；"
+                            "输出保持 RGB，背景保留。需要透明背景时直接传入 RGBA 图像。\n"
+                            "Subject mask (white = subject). When provided, subject stretching / frontal "
+                            "bump / convergence-plane estimation run only on the subject region; when "
+                            "subject_enhance is off, mask affects only convergence-plane estimation; "
+                            "the output stays RGB with the background kept. For transparency, pass an "
+                            "RGBA image directly.",
                 ),
             ],
             outputs=[
                 io.Image.Output(
                     "stereo",
-                    tooltip="Side-by-side left/right pair. Connect to ImageXR VR Viewer.",
+                    tooltip="左右并排的立体图。连接 ImageXR VR Viewer。\n"
+                            "Side-by-side left/right pair. Connect to ImageXR VR Viewer.",
                 ),
             ],
         )
@@ -363,6 +389,9 @@ class ImageXR_MonoToStereo(io.ComfyNode):
             category="image/3d",
             search_aliases=["stereo", "webxr", "vr", "depth", "3d photo", "mono to stereo"],
             description=(
+                "从单张图片估计度量深度并合成校正后的左右眼立体图（输出为左右并排图像）。stereo 输出连接 "
+                "ImageXR VR Viewer（必需的输出节点）预览并进入头显 WebXR。传入 RGBA 图像保留透明度（透视模式下主体悬浮）；"
+                "或传入主体掩码保留背景、让人物更立体。想要更便宜的迭代，请使用 ImageXR Mono To Depth + ImageXR Depth To Stereo。\n"
                 "Estimates metric depth from a single image and synthesizes a "
                 "rectified left/right stereo pair (returned as a side-by-side "
                 "image). Connect stereo to the ImageXR VR Viewer (the required "
@@ -372,22 +401,30 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                 "For cheaper iteration, use ImageXR Mono To Depth + ImageXR Depth To Stereo."
             ),
             inputs=[
-                io.Image.Input("image", tooltip="Source image; the first one of the batch is used. "
+                io.Image.Input("image", tooltip="源图像；批量时取第一张。RGBA 图像保留透明度；"
+                                                "否则请传入主体 mask。\n"
+                                                "Source image; the first one of the batch is used. "
                                                 "RGBA images are kept as-is; otherwise pass a mask input."),
                 *_model_combo(),
                 io.Float.Input(
                     "strength", default=0.018, min=0.002, max=0.030, step=0.001,
-                    tooltip="Max disparity as a fraction of image width. "
+                    tooltip="最大视差，以图像宽度的比例表示。0.007 弱 / 0.010 中 / 0.018 强。\n"
+                            "Max disparity as a fraction of image width. "
                             "0.007 weak / 0.010 mid / 0.018 strong.",
                 ),
                 io.Boolean.Input(
                     "subject_enhance", default=True,
                     tooltip="主体增强：主体局部拉伸（近区域深度梯度铺满 + 增益曲线）与 "
-                            "frontal 前额凸起（椭圆高斯 bump）。关闭后跳过这两个步骤。",
+                            "frontal 前额凸起（椭圆高斯 bump）。关闭后跳过这两个步骤。\n"
+                            "Subject enhancement: local stretching (near-region depth-gradient fill "
+                            "and gain curve) plus the frontal forehead bump (elliptical Gaussian bump). "
+                            "When off, both steps are skipped.",
                 ),
                 io.Float.Input(
                     "pixels_mp", default=2.0, min=0.0, max=64.0, step=0.5,
-                    tooltip="Working resolution budget for the depth estimation stage, in millions of pixels "
+                    tooltip="深度估计阶段的工作分辨率预算，单位百万像素（如 1.5 = 1.5 MP）。图像缩放至该预算后用于测深度，"
+                            "立体渲染仍使用原始尺寸。0 = 不缩放（原生分辨率）。\n"
+                            "Working resolution budget for the depth estimation stage, in millions of pixels "
                             "(e.g. 1.5 = 1.5 MP). The image is downscaled to this area and only the depth is taken from "
                             "the downscaled image; stereo parallax still uses the original resolution. 0 = native "
                             "resolution (unchanged behavior).",
@@ -395,18 +432,25 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                 io.Mask.Input(
                     "mask", optional=True,
                     tooltip="主体区域掩码（白色 = 主体）。提供后主体拉伸/前额凸起/收敛平面估计"
-                            "都只在主体区域内进行，让人物更立体；主体增强开关关闭时 mask 只影响收敛平面估计；"
-                            "输出保持 RGB，背景保留。需要透明背景时直接传入 RGBA 图像。",
+                            "都只在主体区域内进行，让人物更立体；主体增强关闭时 mask 只影响收敛平面估计；"
+                            "输出保持 RGB，背景保留。需要透明背景时直接传入 RGBA 图像。\n"
+                            "Subject mask (white = subject). When provided, subject stretching / frontal "
+                            "bump / convergence-plane estimation run only on the subject region; when "
+                            "subject_enhance is off, mask affects only convergence-plane estimation; "
+                            "the output stays RGB with the background kept. For transparency, pass an "
+                            "RGBA image directly.",
                 ),
             ],
             outputs=[
                 io.Image.Output(
                     "stereo",
-                    tooltip="Side-by-side left/right pair. Connect to ImageXR VR Viewer.",
+                    tooltip="左右并排的立体图。连接 ImageXR VR Viewer。\n"
+                            "Side-by-side left/right pair. Connect to ImageXR VR Viewer.",
                 ),
                 io.Image.Output(
                     "depth",
-                    tooltip="Optional. Color depth preview: hot = near, cool = far, black = invalid.",
+                    tooltip="可选的彩色深度预览：热色 = 近，冷色 = 远，黑色 = 无效。\n"
+                            "Optional. Color depth preview: hot = near, cool = far, black = invalid.",
                 ),
             ],
         )
@@ -453,12 +497,15 @@ class ImageXR_VR_Viewer(io.ComfyNode):
             search_aliases=["webxr", "viewer", "stereo preview", "headset"],
             is_output_node=True,
             description=(
+                "ImageXR 的必需输出节点。预览左右眼立体图，保存至 output/imagexr/latest，"
+                "并提供打开该配对图的头显浏览器「Web XR」按钮。\n"
                 "Required output node for ImageXR. Previews the left/right stereo "
                 "pair, saves it to output/imagexr/latest, and hosts the "
                 "'Web XR' button that opens the pair in the headset browser."
             ),
             inputs=[
-                io.Image.Input("stereo", tooltip="Side-by-side stereo image from ImageXR Mono To Stereo."),
+                io.Image.Input("stereo", tooltip="来自 ImageXR Mono To Stereo 的左右并排立体图像。\n"
+                                                  "Side-by-side stereo image from ImageXR Mono To Stereo."),
             ],
             outputs=[],
         )

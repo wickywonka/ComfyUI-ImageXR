@@ -11,9 +11,9 @@
  *   alpha-blend AR 下会强制清透明，setClearColor 无法关闭透视）：
  *   「切换透视」切换背景壳透明度、透明度与按钮文案，无需退出/重进会话；
  *   设备不支持 immersive-ar 时退化为 immersive-vr，透视开关置灰提示。
- * - 参考空间用 local（会话起始头位为原点），屏幕为空间锁定：固定在 local 参考空间
+ * - 参考空间用 local-floor（会话起始地面为原点，y=0 即地面），屏幕为空间锁定：固定在 local-floor 参考空间
  *   后放置的虚拟屏幕，不跟随头部运动——头部转动/移动不改变屏幕的世界位置。
- *   屏幕按「图片 1/4 处（从顶往下）对齐头显高度」定位：屏幕中心下移 screenH/4。
+ *   横图屏幕按「图片 1/4 处（从顶往下）对齐头显高度」定位；竖图图片底边对齐地面（y=0），按钮移至图片上方。
  *   AR 模式下通过 XR Anchors 进一步钉住屏幕：锚点始终固定在现实世界，即使
  *   系统参考空间原点漂移/重定位，屏幕也不会随之晃动；VR 模式退回到静态放置。
  * - 左眼图给左眼、右眼图给右眼：three 在 XR 下对每个 view 各渲染一次场景，
@@ -22,7 +22,8 @@
  *   让图片内容融入背景而非矩形卡片；淡出宽度为世界空间常量，不随缩放变化。
  * - 每个手柄一条激光射线延伸到按钮墙面，端点带圆点光标；射线打中任一按钮
  *   时光标与射线变红。注视点按（gaze）模式只显示中心圆点。
- * - 屏幕下方两个按钮：白色 PNG 图标（左：眼睛 = 切换透视；右：叉 = 退出 VR）。手柄扳机或注视点按
+ * - 两个按钮：白色 PNG 图标（左：眼睛 = 切换透视；右：叉 = 退出 VR）。横图放屏幕下方，竖图放图片上方。
+ *   手柄扳机或注视点按
  *   （select）射线打中即触发；头显 Meta 菜单键同样可以直接结束会话。
  *   按钮平时压暗（40% 透明度），射线指上去时平滑淡入全亮；每个按钮下有圆形毛玻璃底板。
  * - 左摇杆（xr-standard axes[3] = thumbstick Y，前推为负）前后推屏幕：双手柄取和，屏幕朝头部前移/后退，
@@ -43,7 +44,9 @@ let active = null;
 let preferredPassthrough = false;   // 记住用户上次的透视偏好，节点按钮重进时沿用
 
 // 虚拟屏幕按「人像等值」恒定高度：人像 1.7m 站 1.5m 处，画面人物占高 90%
-// 屏幕定位：图片从顶往下 1/4 处对齐头显高度（屏幕中心下移 screenH/4）。
+// 屏幕定位（横图）：图片从顶往下 1/4 处对齐头显高度（屏幕中心下移 screenH/4）。
+// 屏幕定位（竖图）：图片底边对齐 XR 空间地面（local-floor 中地面即 y=0），
+// 屏幕中心位于 screenH/2，按钮改在图片上方（下方已是地面）。
 // → 屏幕高 = 1.7 / 0.9 ≈ 1.89m。屏幕宽 = 1.89m × 实际宽高比，随图像自动换算。
 // 换算表（屏幕高 1.89m）：2:3≈1.26m、3:2≈2.83m、3:4≈1.42m、4:3≈2.52m、9:16≈1.06m、
 // 16:9≈3.36m、1:1≈1.89m、21:9≈4.41m、9:21≈0.81m。
@@ -99,6 +102,7 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
     loadTexture(btnIconUrl("disc.png")),
   ]);
   const aspect = texL.image.width / texL.image.height;
+  const isPortrait = aspect < 1;
   const screenH = FRAME_H_M;
   const screenW = screenH * aspect;
 
@@ -112,7 +116,7 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
   // 透视模式必须清透明，否则挡住 passthrough 环境。
   renderer.setClearColor(0x000000, passthrough ? 0 : 1);
   renderer.xr.enabled = true;
-  renderer.xr.setReferenceSpaceType("local");
+  renderer.xr.setReferenceSpaceType("local-floor");   // y=0 即地面
   // 禁止边缘分辨率降低（foveated rendering）：three 默认 foveation=1.0（最大）。
   renderer.xr.setFoveation(0);
   // 提高 eye buffer 分辨率：默认渲染 scale 1.0 = Quest 3 每眼 1680x1760；
@@ -213,10 +217,10 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
     return { mesh, dirX: c.dirX, dirY: c.dirY };
   });
 
-  // 屏幕下方两个按钮：切换透视（左，眼睛图标）+ 退出 VR（右，叉图标）。
-  // 按钮保持原始大小/位置（不随图片缩放）。
-  const btnY = -screenH / 2 - BTN.gap - BTN.h / 2;
-  // 图片底边不得压住按钮：scale < 1 + 2*(gap - 安全边距)/screenH
+  // 两个按钮：切换透视（左，眼睛图标）+ 退出 VR（右，叉图标），按钮保持原始大小/位置。
+  // 横图放在屏幕下方；竖图图片底边贴地面，按钮放在图片上方。
+  const btnY = (isPortrait ? 1 : -1) * (screenH / 2 + BTN.gap + BTN.h / 2);
+  // 图片边不得压住按钮：scale < 1 + 2*(gap - 安全边距)/screenH
   const maxScale = 1 + 2 * (BTN.gap - 0.02) / screenH;
   const exitX = BTN.w / 2 + BTN.pairGap / 2;
   const toggleX = -exitX;
@@ -347,13 +351,14 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
   // 设备不支持/失败时退回静态放置，不影响任何已有功能。
   let worldAnchor = null;
   let worldAnchorFailed = false;
+  let headY0 = null;   // 首帧捕获的头位高度（local-floor 坐标下），无锚点时用于横图头显高度定位
   const _anchorTmp = { x: 0, y: 0, z: 0 };
   const maybeCreateAnchor = (frame, dist) => {
     if (worldAnchor || worldAnchorFailed || !frame) return;
     if (typeof frame.createAnchor !== 'function') { worldAnchorFailed = true; return; }
     try {
       frame.createAnchor(
-        new XRRigidTransform({ x: 0, y: 0, z: -dist }, { x: 0, y: 0, z: 0, w: 1 }),
+        new XRRigidTransform({ x: 0, y: headY0, z: -dist }, { x: 0, y: 0, z: 0, w: 1 }),
         refSpace()
       ).then((a) => { worldAnchor = a; state.worldAnchor = a; })
         .catch(() => { worldAnchorFailed = true; });
@@ -400,13 +405,17 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
     const maxOffset = distance - MOVE_MIN_M;
     moveOffset = THREE.MathUtils.clamp(moveOffset + smoothStick * MOVE_SPEED * dt, minOffset, maxOffset);
 
+    // 记录首帧头位高度（local-floor 坐标下），无锚点时用于横图头显高度定位
+    if (headY0 === null) headY0 = renderer.xr.getCamera().position.y;
+
     // 创建/查询世界锚点（AR 模式 + 设备支持锚点时）：屏幕按锚点位置放置
     maybeCreateAnchor(frame, distance);
     const anchor = anchorPos(frame);
     const gx = anchor ? anchor.x : 0;
-    const gy = anchor ? anchor.y : 0;
-    // 图片 1/4 处（从顶往下）对齐头显高度：屏幕组整体下移 screenH/4（头位为零点）
-    const groupY = gy - screenH / 4;
+    const gy = anchor ? anchor.y : headY0;
+    // 横图：图片 1/4 处（从顶往下）对齐头显高度，屏幕组整体下移 screenH/4；
+    // 竖图：图片底边对齐地面（地面即 y=0），屏幕中心位于 screenH/2。
+    const groupY = isPortrait ? screenH / 2 : gy - screenH / 4;
     const baseZ = anchor ? anchor.z : -distance;
     const planeZ = baseZ + moveOffset;
 
@@ -596,7 +605,7 @@ export async function enterImageXR({ left, right, distance = 1.5, passthrough = 
       h.mesh.scale.set(h.dirX * s, h.dirY * s, 1);
     }
 
-    // 屏幕保持空间锁定：无锚点时固定在 local 参考空间；有锚点时跟随锚点
+    // 屏幕保持空间锁定：无锚点时固定在 local-floor 参考空间；有锚点时跟随锚点
     screenGroup.position.set(dragX + gx, dragY + groupY, baseZ + moveOffset);
     screenGroup.quaternion.identity();
 

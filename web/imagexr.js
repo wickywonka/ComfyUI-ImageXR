@@ -43,11 +43,6 @@ app.registerExtension({
         setValue: () => {},
       });
 
-      const distWidget = node.addWidget(
-        "number", "vr_distance_m", 2.0, null, { min: 1.0, max: 8.0, step: 0.5 }
-      );
-      if (distWidget) distWidget.serialize = false;
-
       const vrButton = node.addWidget("button", "进入/退出 VR", null, async () => {
         if (isImageXRActive()) {
           closeActiveXR();
@@ -70,7 +65,6 @@ app.registerExtension({
           await enterImageXR({
             left: node.__leftUrl,
             right: node.__rightUrl,
-            distance: +distWidget.value || 2.0,
             passthrough: getPreferredPassthrough(),
           });
         } catch (e) {

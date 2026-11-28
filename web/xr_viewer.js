@@ -17,14 +17,14 @@
  *   系统参考空间原点漂移/重定位，屏幕也不会随之晃动；VR 模式退回到静态放置。
  * - 左眼图给左眼、右眼图给右眼：three 在 XR 下对每个 view 各渲染一次场景，
  *   material.onBeforeRender 收到的 camera 就是当前 view 相机，据此换纹理。
- * - 透视模式下屏幕边缘做软淡出（纹理 alpha 烘焙）：边缘透明渐变，让图片内容融入环境
- *   而非矩形卡片。
+ * - 透视模式下屏幕边缘做软淡出（shader 世界空间圆角矩形 fade）：边缘透明渐变，
+ *   让图片内容融入环境而非矩形卡片；淡出宽度为世界空间常量，不随缩放变化。
  * - 每个手柄一条激光射线延伸到按钮墙面，端点带圆点光标；射线打中任一按钮
  *   时光标与射线变红。注视点按（gaze）模式只显示中心圆点。
  * - 屏幕下方两个按钮：绿「切换透视」、红「退出 VR」。手柄扳机或注视点按
  *   （select）射线打中即触发；头显 Meta 菜单键同样可以直接结束会话。
  * - 左摇杆（xr-standard axes[3] = thumbstick Y，前推为负）前后推屏幕：双手柄取和，屏幕朝头部前移/后退，
- *   距离钳制在 [0.5, 8.0] 米（相对节点给定的 vr_distance_m 基线），按钮/光标同步跟随。
+ *   距离钳制在 [0.5, 8.0] 米（相对 1.5m 的固定默认距离），按钮/光标同步跟随。
  * - 抓握键（xr-standard buttons[1]，squeeze）按住时：射线与屏幕墙面的交点作为抓点，
  *   手部跟随抓点拖动屏幕（平面内 x/y 平移，限位 1.2m × 0.9m），松开即停。
  * - 四角缩放手柄：扳机键（xr-standard buttons[0]，trigger）按住 + 射线指向角点时，
@@ -40,7 +40,11 @@ import * as THREE from "./vendor/three.module.js";
 let active = null;
 let preferredPassthrough = false;   // 记住用户上次的透视偏好，节点按钮重进时沿用
 
-const SCREEN_W_M = 1.6;          // 虚拟屏幕宽度（从 2.4 缩 33%，配合默认距离 2m 保持视觉大小不变）
+// 虚拟屏幕按「人像等值」恒定高度：人像 1.7m 站 1.5m 处，画面人物占高 90%
+// → 屏幕高 = 1.7 / 0.9 ≈ 1.89m。屏幕宽 = 1.89m × 实际宽高比，随图像自动换算。
+// 换算表（屏幕高 1.89m）：2:3≈1.26m、3:2≈2.83m、3:4≈1.42m、4:3≈2.52m、9:16≈1.06m、
+// 16:9≈3.36m、1:1≈1.89m、21:9≈4.41m、9:21≈0.81m。
+const FRAME_H_M = 1.89;
 const BTN = { w: 0.36, h: 0.12, gap: 0.18, pairGap: 0.06 };
 const MOVE_MIN_M = 0.5, MOVE_MAX_M = 8.0, MOVE_SPEED = 1.6, MOVE_DEADZONE = 0.12;
 const DRAG_LIMIT_X = 1.2, DRAG_LIMIT_Y = 0.9;
@@ -52,42 +56,6 @@ const CORNER_HIT_DIST = 0.25;
 const HANDLE_SIZE = 0.14;      // 角点把手平面边长（米）
 const COLOR_IDLE = 0xffffff;
 const COLOR_HIT = 0xff4444;
-
-function makeSoftEdgedTexture(img) {
-  // 透视模式下为图片边缘做软淡出并圆角：按到圆角矩形边界的距离做平滑步进，
-  // 边缘 alpha 渐变淡出到 0（区域为最短边的 8%），融入真实环境而不是矩形卡片。
-  // 结果直接烘焙进纹理的 alpha 通道，不依赖渲染器的 alphaMap 合成行为。
-  const w = img.width, h = img.height;
-  const c = document.createElement("canvas");
-  c.width = w; c.height = h;
-  const ctx = c.getContext("2d");
-  ctx.drawImage(img, 0, 0, w, h);
-  const minSide = Math.min(w, h);
-  const fade = Math.max(4, Math.floor(minSide * 0.08));
-  const radius = Math.max(8, Math.floor(minSide * 0.08));
-  const cx = (w - 1) / 2, cy = (h - 1) / 2;
-  const rx = w / 2 - radius, ry = h / 2 - radius;
-  const data = ctx.getImageData(0, 0, w, h);
-  const px = data.data;
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const qx = Math.abs(x - cx) - rx;
-      const qy = Math.abs(y - cy) - ry;
-      const ax = Math.max(qx, 0), ay = Math.max(qy, 0);
-      const dist = Math.sqrt(ax * ax + ay * ay) + Math.min(Math.max(qx, qy), 0) - radius;
-      // dist < 0 在圆角矩形内、> 0 在外；内部完全不透明，边界外完全透明
-      const t = Math.min(Math.max(-dist / fade, 0), 1);
-      const eased = t * t * (3 - 2 * t);
-      const i = (y * w + x) * 4;
-      px[i + 3] = Math.round(px[i + 3] * eased);
-    }
-  }
-  ctx.putImageData(data, 0, 0);
-  const t = new THREE.CanvasTexture(c);
-  t.colorSpace = THREE.SRGBColorSpace;
-  t.needsUpdate = true;
-  return t;
-}
 
 export function getPreferredPassthrough() {
   return preferredPassthrough;
@@ -102,12 +70,12 @@ export function closeActiveXR() {
  * @param {object} opts
  * @param {string} opts.left  左眼图 URL
  * @param {string} opts.right 右眼图 URL
- * @param {number} [opts.distance] 屏幕距离（米）
+ * @param {number} [opts.distance] 屏幕距离（米，默认 1.5）
  * @param {boolean} [opts.passthrough] 透视模式（immersive-ar）
  * @param {Function} [opts.onEnd] 会话结束回调
  * @returns {Promise<{close: () => Promise<void>}>}
  */
-export async function enterImageXR({ left, right, distance = 2.0, passthrough = false, onEnd }) {
+export async function enterImageXR({ left, right, distance = 1.5, passthrough = false, onEnd }) {
   if (active) await active.close();
   if (!("xr" in navigator)) throw new Error("此浏览器不支持 WebXR");
 
@@ -122,7 +90,8 @@ export async function enterImageXR({ left, right, distance = 2.0, passthrough = 
 
   const [texL, texR] = await Promise.all([loadTexture(left), loadTexture(right)]);
   const aspect = texL.image.width / texL.image.height;
-  const screenH = SCREEN_W_M / aspect;
+  const screenH = FRAME_H_M;
+  const screenW = screenH * aspect;
 
   // 透视（immersive-ar）要求 canvas 透明且可见（display:none 会让 Quest 浏览器
   // 不合成 passthrough 层）。XR 期间头显显示的是 XR 层而非页面，透明 canvas 无副作用。
@@ -180,17 +149,34 @@ export async function enterImageXR({ left, right, distance = 2.0, passthrough = 
     backdrop.material.needsUpdate = true;
   };
 
-  // 透视模式下把屏幕边缘做软淡出（透明渐变），让图片内容融入环境而非矩形卡片。
-  const softTex = { L: null, R: null };
+  // 透视模式下把屏幕边缘做软淡出（圆角矩形 + 世界空间常宽渐变），让图片内容融入环境而非矩形卡片。
+  // 淡出宽度按屏幕世界尺寸常量计算（不随缩放变宽），否则缩放放大时边角会铺出一大片透明区域、
+  // 透露出透视下的真实世界。在 fragment 里用圆角矩形的径向距离做平滑步进，alpha 再乘进颜色。
+  const FADE_WORLD_M = Math.min(screenW, screenH) * 0.08;
+  const screenFade = { value: 1 };   // 当前缩放倍率，供世界空间淡出的平面尺寸换算
   let currentFade = false;
   const screenMat = new THREE.MeshBasicMaterial({ map: texL, transparent: false });
+  screenMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uScale = screenFade;
+    shader.fragmentShader = "uniform float uScale;\n" + shader.fragmentShader.replace(
+      "#include <map_fragment>",
+      `#include <map_fragment>
+       {
+         float planeW = ${screenW.toFixed(4)} * uScale;
+         float planeH = ${screenH.toFixed(4)} * uScale;
+         vec2 halfSize = vec2(planeW, planeH) * 0.5;
+         vec2 wx = (vMapUv - 0.5) * vec2(planeW, planeH);
+         vec2 a = abs(wx) - (halfSize - vec2(${FADE_WORLD_M.toFixed(4)}));
+         float dist = length(max(a, vec2(0.0))) + min(max(a.x, a.y), 0.0) - ${FADE_WORLD_M.toFixed(4)};
+         float t = clamp(-dist / ${FADE_WORLD_M.toFixed(4)}, 0.0, 1.0);
+         t = t * t * (3.0 - 2.0 * t);
+         diffuseColor.a *= t;
+       }`
+    );
+  };
 
   const applyFade = () => {
     screenMat.transparent = currentFade;
-    if (currentFade) {
-      if (!softTex.L) softTex.L = makeSoftEdgedTexture(texL.image);
-      if (!softTex.R) softTex.R = makeSoftEdgedTexture(texR.image);
-    }
     screenMat.needsUpdate = true;
   };
 
@@ -204,11 +190,9 @@ export async function enterImageXR({ left, right, distance = 2.0, passthrough = 
     const head = xrRenderer.xr.getCamera();
     _headRight.set(1, 0, 0).applyQuaternion(head.quaternion);
     _off.copy(viewCamera.position).sub(head.position);
-    screenMat.map = currentFade
-      ? (_off.dot(_headRight) >= 0 ? softTex.R : softTex.L)
-      : (_off.dot(_headRight) >= 0 ? texR : texL);
+    screenMat.map = _off.dot(_headRight) >= 0 ? texR : texL;
   };
-  const screen = new THREE.Mesh(new THREE.PlaneGeometry(SCREEN_W_M, screenH), screenMat);
+  const screen = new THREE.Mesh(new THREE.PlaneGeometry(screenW, screenH), screenMat);
   screen.position.set(0, 0, 0);
   screenGroup.add(screen);
 
@@ -221,7 +205,7 @@ export async function enterImageXR({ left, right, distance = 2.0, passthrough = 
       new THREE.PlaneGeometry(HANDLE_SIZE, HANDLE_SIZE),
       new THREE.MeshBasicMaterial({ map: handleTex, transparent: true, side: THREE.DoubleSide })
     );
-    mesh.position.set(c.dirX * (SCREEN_W_M / 2 - HANDLE_SIZE / 2), c.dirY * (screenH / 2 - HANDLE_SIZE / 2), 0.02);
+    mesh.position.set(c.dirX * (screenW / 2 - HANDLE_SIZE / 2), c.dirY * (screenH / 2 - HANDLE_SIZE / 2), 0.02);
     mesh.scale.set(c.dirX, c.dirY, 1);
     mesh.visible = false;
     screenGroup.add(mesh);
@@ -282,7 +266,7 @@ export async function enterImageXR({ left, right, distance = 2.0, passthrough = 
   const state = {
     session, renderer, scene, canvas, texL, texR,
     distance, arSupported,
-    passthrough, softTex,
+    passthrough,
     worldAnchor: null,
     running: true, onEnd,
   };
@@ -418,17 +402,12 @@ export async function enterImageXR({ left, right, distance = 2.0, passthrough = 
     const baseZ = anchor ? anchor.z : -distance;
     const planeZ = baseZ + moveOffset;
 
-    // 按当前缩放倍率同步屏幕与四角把手（按钮保持原始大小/位置，不随缩放变化）
-    const curW = SCREEN_W_M * screenScale;
+    // 按当前缩放倍率同步屏幕（按钮保持原始大小/位置，不随缩放变化）。
+    // 角把手位置/大小在悬停判定之后统一计算，见下面的高亮回路。
+    const curW = screenW * screenScale;
     const curH = screenH * screenScale;
-    const curHandle = HANDLE_SIZE * screenScale;
     screen.scale.set(screenScale, screenScale, 1);
-    for (const h of cornerHandles) {
-      h.mesh.position.set(
-        h.dirX * (curW / 2 - curHandle / 2),
-        h.dirY * (curH / 2 - curHandle / 2),
-        0.02);
-    }
+    screenFade.value = screenScale;
     hoverCornerIdx = -1;
 
     // B/Y（xr-standard buttons[5]，右手 B / 左手 Y）按下即退出；沿边沿触发防连发。
@@ -576,13 +555,20 @@ export async function enterImageXR({ left, right, distance = 2.0, passthrough = 
     }
     if (!triggerActive) resizeCorner = null;
 
-    // 角把手默认隐藏，仅当指针悬停在角点上时显示并高亮
+    // 角把手默认隐藏，仅当指针悬停在角点上时显示并高亮。
+    // 把手中心 = 角点 - dir * 当前视觉半边，使 L 形肘部精确贴住角点
+    // （高亮时视觉尺寸为 1.6 倍，必须按高亮后的尺寸算位置，否则会穿出角点）。
     for (let i = 0; i < cornerHandles.length; i++) {
       const h = cornerHandles[i];
       const active = i === hoverCornerIdx;
+      const s = screenScale * (active ? 1.6 : 1.0);   // 抓点等比缩放
+      const visualHandle = HANDLE_SIZE * s;
       h.mesh.visible = active;
       h.mesh.material.color.setHex(0xffffff);   // 抓点始终白色
-      const s = screenScale * (active ? 1.6 : 1.0);   // 抓点等比缩放
+      h.mesh.position.set(
+        h.dirX * (curW / 2 - visualHandle / 2),
+        h.dirY * (curH / 2 - visualHandle / 2),
+        0.02);
       h.mesh.scale.set(h.dirX * s, h.dirY * s, 1);
     }
 
@@ -676,8 +662,6 @@ function cleanup(state) {
   }
   state.texL.dispose();
   state.texR.dispose();
-  if (state.softTex.L) state.softTex.L.dispose();
-  if (state.softTex.R) state.softTex.R.dispose();
   renderer.dispose();
   state.canvas.remove();
   if (active === state) active = null;

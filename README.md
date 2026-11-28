@@ -6,6 +6,16 @@
   由 metric depth 合成校正后的左右眼图像，主输出为 `stereo`（并排左右图），接给
   Viewer 节点；`depth` 为可选输出，按需连接。
 
+## 节点拆分（深度 / 视差）
+
+`ImageXR_MonoToStereo`（融合节点，向后兼容）内部做两件事：深度估计和视差合成。
+如果想单独迭代视差参数，可以用两个拆分节点：
+
+- **`ImageXR_MonoToDepth`**（深度估计）：image + model + pixels_mp → `depth`（自定义 socket，度量深度）+ `depth_preview`（彩色预览：热色近、冷色远、黑色无效）。只有这一步会调用深度模型。
+- **`ImageXR_DepthToStereo`**（视差合成）：image + depth + mask（可选）+ strength + subject_enhance → `stereo`。改 strength / subject_enhance / mask 只重跑这个节点，不会重新调用深度模型。
+
+融合节点相当于「MonoToDepth → DepthToStereo」一键串联，输出完全一致；新流程建议用拆分节点，融合节点保留作兼容。
+
 ## 节点参数
 
 只需手动调 `strength`（默认 0.018，0.007 弱 / 0.010 中 / 0.018 强），决定前景弹出幅度。其余参数按深度自动推导，不再暴露为节点输入。

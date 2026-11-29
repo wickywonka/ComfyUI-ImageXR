@@ -35,6 +35,10 @@ EDGE_SUPPRESS_MAX = 0.7
 # 左右眼选中深度差超过该值（归一化单位）计为不一致。隐藏常量。
 CONSISTENCY_BAD_THRESHOLD = 0.3
 
+# 远端视差软上限（归一化单位）：warp 前对 (d-conv) 负分支 tanh 饱和，
+# 限定远端最大视差、提高左右重合率；正分支（近端 pop-out）不受影响。隐藏常量。
+FAR_DISPARITY_LIMIT = 0.35
+
 
 
 
@@ -367,6 +371,18 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     return outs[0], outs[1], masks
 
 
+def _compress_far_disparity(d: torch.Tensor, convergence: float) -> torch.Tensor:
+    """Soft-limit the far (behind-screen) branch of d-convergence with tanh,
+    leaving the near pop-out branch linear. Caps far disparity for left/right
+    overlap without touching near depth, and absorbs the range-expansion
+    re-centering that otherwise pushes the far field back."""
+    delta = d - convergence
+    return convergence + torch.where(
+        delta >= 0, delta,
+        -FAR_DISPARITY_LIMIT * torch.tanh(-delta / FAR_DISPARITY_LIMIT),
+    )
+
+
 def synthesize_stereo(
     image: torch.Tensor,
     depth: torch.Tensor,
@@ -460,6 +476,7 @@ def synthesize_stereo(
             _center_bias = float(meta_final_depth.mean()) - convergence
         meta_final_depth = meta_final_depth - _center_bias
         d = meta_final_depth - DEPTH_PUSH_BACK
+    d = _compress_far_disparity(d, convergence)
     edgeW = _edge_fade(image.shape[-1], device)
 
     left, right, masks = _warp_eyes(image, d, strength, convergence, edgeW, edge_map=edge_map)

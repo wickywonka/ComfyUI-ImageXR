@@ -183,5 +183,40 @@ class MergeStretchTest(unittest.TestCase):
                 self.assertIn(k, meta)
 
 
+class FarDisparityTest(unittest.TestCase):
+    def test_near_branch_unchanged(self):
+        conv = 0.6
+        d = conv + torch.linspace(0.0, 0.4, 100)
+        out = stereo._compress_far_disparity(d, conv)
+        self.assertTrue(torch.allclose(out, d, atol=1e-6))
+
+    def test_far_branch_capped(self):
+        conv = 0.6
+        d = conv - torch.linspace(0.0, 10.0, 100)
+        delta = stereo._compress_far_disparity(d, conv) - conv
+        self.assertLessEqual(float(delta.min()), 0.0)
+        self.assertGreater(float(delta.min()), -stereo.FAR_DISPARITY_LIMIT)
+
+    def test_far_monotonic(self):
+        conv = 0.5
+        d = conv - torch.linspace(0.0, 5.0, 50)
+        out = stereo._compress_far_disparity(d, conv)
+        # farther input stays farther output (ordering preserved), just compressed
+        self.assertTrue(torch.all(out[1:] <= out[:-1] + 1e-6))
+
+    def test_zero_continuous(self):
+        conv = 0.5
+        d = torch.tensor([conv])
+        out = stereo._compress_far_disparity(d, conv)
+        self.assertAlmostEqual(float(out[0]), conv, places=6)
+
+    def test_synthesize_far_bounded(self):
+        image = torch.rand(3, 64, 64)
+        z = torch.linspace(0.5, 60.0, 64).view(1, 64).expand(64, 64).contiguous()
+        _, _, meta = stereo.synthesize_stereo(image, z, strength=0.006, range_expand=True)
+        delta = meta["final_depth"] - meta["convergence"]
+        self.assertGreater(float(delta.min()), -stereo.FAR_DISPARITY_LIMIT - 1e-5)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

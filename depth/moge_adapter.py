@@ -107,11 +107,13 @@ class MoGeEstimator(DepthEstimator):
             focal_px = (w / 2.0) / math.tan(fov_x / 2.0)
 
         normal = output.get("normal")
+        if normal is not None:
+            normal = torch.nan_to_num(normal.float().cpu())
         return DepthResult(
             depth=depth.float().cpu(),
             focallength_px=focal_px,
             inverse_depth=None,
-            normal=normal.float().cpu() if normal is not None else None,
+            normal=normal,
         )
 
 

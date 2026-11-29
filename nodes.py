@@ -173,6 +173,8 @@ def _estimate_depth_impl(rgb, model, pixels_mp):
             normal.permute(2, 0, 1).unsqueeze(0),
             size=(h, w), mode="bilinear", align_corners=False,
         )[0].permute(1, 2, 0)
+        # 双线性插值会混合相邻方向、损失单位长度，重新归一化。
+        normal = normal / normal.norm(dim=-1, keepdim=True).clamp(min=1e-6)
     return depth, result.focallength_px, normal
 
 

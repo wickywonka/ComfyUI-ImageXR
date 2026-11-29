@@ -147,7 +147,8 @@ def _estimate_depth_impl(rgb, model, pixels_mp):
     if work_size is not None:
         new_h, new_w = work_size
         work_rgb = F.interpolate(
-            rgb.unsqueeze(0), size=(new_h, new_w), mode="bilinear", align_corners=False
+            rgb.unsqueeze(0), size=(new_h, new_w), mode="bilinear",
+            align_corners=False, antialias=True,
         )[0]
     else:
         work_rgb = rgb

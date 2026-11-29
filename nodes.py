@@ -11,7 +11,7 @@ import folder_paths
 from comfy import model_management as mm
 
 from .depth import create_estimator, fingerprint_model_files, list_model_files
-from .stereo import synthesize_stereo, auto_max_depth_m
+from .stereo import synthesize_stereo, auto_max_depth_m, _safe_quantile
 
 LATEST_DIR = os.path.join("imagexr", "latest")
 
@@ -76,7 +76,7 @@ def _depth_preview(depth: torch.Tensor) -> torch.Tensor:
     finite = d[torch.isfinite(d)]
     if finite.numel() == 0:
         return torch.zeros(3, *depth.shape)
-    lo, hi = torch.quantile(finite, torch.tensor([0.005, 0.995], device=d.device))
+    lo, hi = _safe_quantile(finite, torch.tensor([0.005, 0.995], device=d.device))
     if hi - lo < 1e-6:
         hi = lo + 1e-6
     t = 1.0 - (d - lo) / (hi - lo)
@@ -101,7 +101,7 @@ def _processed_depth_preview(depth: torch.Tensor, invalid: torch.Tensor) -> torc
     vals = d[valid]
     if vals.numel() == 0:
         return torch.zeros(3, *d.shape)
-    lo, hi = torch.quantile(vals, torch.tensor([0.005, 0.995], device=d.device))
+    lo, hi = _safe_quantile(vals, torch.tensor([0.005, 0.995], device=d.device))
     if hi - lo < 1e-6:
         hi = lo + 1e-6
     t = (d - lo) / (hi - lo)

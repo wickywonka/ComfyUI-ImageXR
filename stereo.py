@@ -36,6 +36,24 @@ def _smoothstep(x: torch.Tensor, e0: float, e1: float) -> torch.Tensor:
     return t * t * (3.0 - 2.0 * t)
 
 
+# torch.quantile caps its input near 2^24 elements; subsample above 8M.
+_QUANTILE_MAX = 1 << 23
+
+
+def _safe_quantile(t: torch.Tensor, q) -> torch.Tensor:
+    """Quantile over a flattened tensor, subsampling deterministically when the
+    element count exceeds torch.quantile's ~16.7M limit. Percentiles are robust
+    statistics; a fixed-stride sample keeps results reproducible for caching."""
+    flat = t.reshape(-1)
+    n = flat.numel()
+    if n > _QUANTILE_MAX:
+        step = (n + _QUANTILE_MAX - 1) // _QUANTILE_MAX
+        flat = flat[::step]
+    if torch.is_tensor(q):
+        q = q.to(flat.device)
+    return torch.quantile(flat, q)
+
+
 def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
     """Normalize (clamped) metric depth to [0,1], 1=near 0=far, robust to sky.
 
@@ -44,8 +62,7 @@ def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
     global so the background keeps its own depth gradient.
     """
     src = -torch.log(z)
-    flat = src.flatten()
-    lo, hi = torch.quantile(flat, torch.tensor([0.01, 0.98], device=z.device))
+    lo, hi = _safe_quantile(src, torch.tensor([0.01, 0.98], device=z.device))
     if hi - lo < 1e-4:
         return torch.full_like(z, 0.5)
     d = (src - lo) / (hi - lo)        # larger src = nearer
@@ -68,7 +85,7 @@ def auto_max_depth_m(depth: torch.Tensor) -> float:
     finite = depth[torch.isfinite(depth)]
     if finite.numel() < 100:
         return 60.0
-    far = float(torch.quantile(finite, 0.99))
+    far = float(_safe_quantile(finite, 0.99))
     return min(max(far, 1.0), 500.0)
 
 
@@ -79,12 +96,12 @@ def _subject_median(d: torch.Tensor, fg: torch.Tensor | None = None) -> float:
     foreground is detected."""
     subj = fg.bool() if fg is not None else (d > 0.5)
     if subj.sum().item() < 100:
-        return float(torch.quantile(d.flatten(), 0.20))
+        return float(_safe_quantile(d, 0.20))
     # Clamp to a sane ceiling: on saturated scenes the enhanced subject depth
     # stacks at the top of the range (median -> 1.0), which would flatten the
     # whole subject to a single plane at the max. The screen plane must stay
     # inside the subject's sane depth band.
-    return min(float(torch.quantile(d[subj], 0.50)), 0.95)
+    return min(float(_safe_quantile(d[subj], 0.50)), 0.95)
 
 
 def auto_convergence(depth: torch.Tensor, max_depth_m: float, fg: torch.Tensor | None = None) -> float:
@@ -271,7 +288,7 @@ def _edge_suppress(d: torch.Tensor, width: int = 13) -> torch.Tensor:
     nz = g[g > 1e-4]
     if nz.numel() < 100:
         return torch.zeros_like(d)
-    p90 = torch.quantile(nz, 0.90)
+    p90 = _safe_quantile(nz, 0.90)
     w = _smoothstep(g / max(p90, 1e-6), 0.35, 0.85)
     return _gaussian_blur(w, sigma=4.0, kernel_size=width)
 

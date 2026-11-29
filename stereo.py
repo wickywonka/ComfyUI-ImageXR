@@ -3,6 +3,14 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+try:
+    from .depth_refine import apply_normal_edge
+    from .depth_process import prepare_depth
+except ImportError:
+    # 直接 import stereo 时（无父包），使用顶层模块。
+    from depth_refine import apply_normal_edge
+    from depth_process import prepare_depth
+
 MIN_DEPTH_M = 0.02
 
 # 整体推深：range 扩充后、warp 前，把所有归一化深度值平移 -DEPTH_PUSH_BACK。
@@ -20,7 +28,7 @@ DEPTH_EXPAND_BLEND = 0.10
 # 近距离 pop-out 斜率：d > conv 时实际斜率为该值。
 DEPTH_EXPAND_NEAR = 5.0
 # 远距离扩充因子：超出保护带后的斜率。
-DEPTH_EXPAND_FAR = 5.0
+DEPTH_EXPAND_FAR = 2.0
 
 
 # 主体增强档位：low 为当前（历史）参数。medium/high 按档位递增增益。
@@ -485,6 +493,8 @@ def synthesize_stereo(
     fg: torch.Tensor | None = None,
     subject_enhance="low",
     depth_curve="log",
+    normal: torch.Tensor | None = None,
+    depth_processing: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Warp one view into rectified left/right images from metric depth.
 
@@ -523,6 +533,10 @@ def synthesize_stereo(
             maps to "low", False to "off"). "off" skips both steps.
         depth_curve: "log" (default, -log z, more even near/far balance) / "inverse" (1/z,
             closest to real parallax) / "linear" (raw metric depth). Applied at the percentile-normalization step.
+        normal: (H, W, 3) unit normal from MoGe (optional, ignored by other backends) — when provided,
+            its energy is fused into the warp edge suppression to sharpen silhouette transitions.
+        depth_processing: when False, skips the stretch/normalize/enhance/bilateral/blur preparation
+            (keeps only the percentile normalization). The normal fusion at the warp stage always applies.
 
     Returns (left, right, meta) where meta carries the convergence,
     max_depth_m, per-eye valid masks and the left/right consistency stats.
@@ -536,24 +550,13 @@ def synthesize_stereo(
     z = torch.where(torch.isfinite(z), z, torch.full_like(z, max_depth_m))
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
 
-    d = _percentile_depth(z, depth_curve)
-    d = _overall_stretch(d)
-    preset = subject_enhance_preset(subject_enhance)[1]
-    if preset is not None:
-        d = _local_subject_stretch(d, fg=fg,
-                                   out_lo=preset["stretch_out_lo"], out_hi=preset["stretch_out_hi"],
-                                   gain=preset["stretch_gain"])
-        d = _frontal_bump(d, fg=fg, amp=preset["bump_amp"], lo_ref=preset["bump_lo_ref"])
-
-    d = _asym_bilateral(d, image, fg=fg)
-    # Blur uses the pre-blur edge map so strong edges keep most of their depth;
-    # the warp suppression (edge_map below) is computed AFTER the smoothing,
-    # like the original full-Gaussian path — a sharp edge map over a smooth
-    # depth concentrates the shift discontinuity and makes the crossing scan
-    # jitter (teeth) while pulling the silhouette inward.
-    edge_map0 = _edge_suppress(d)
-    d = _adaptive_blur(d, edge_map0)
-    edge_map = _edge_suppress(d)
+    if depth_processing:
+        d, edge_map = prepare_depth(z, image, fg, subject_enhance, depth_curve)
+    else:
+        # 绕过拉伸/归一化/增强/平滑/bilateral 整个步骤，只保留 percentile 归一化。
+        d = _percentile_depth(z, depth_curve)
+        edge_map = _edge_suppress(d)
+    edge_map = apply_normal_edge(edge_map, normal)
 
     # Screen plane comes from the depth actually used for the warp (post
     # enhancement and smoothing), not from the raw percentile depth. The

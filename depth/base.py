@@ -21,6 +21,7 @@ class DepthResult:
     depth: torch.Tensor
     focallength_px: Optional[float]
     inverse_depth: Optional[torch.Tensor] = None
+    normal: Optional[torch.Tensor] = None  # (H, W, 3) unit normal, or None when unavailable
 
 
 class DepthEstimator(ABC):

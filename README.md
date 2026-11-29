@@ -19,6 +19,9 @@ This custom node pack provides four nodes:
 - **ImageXR Mono To Depth**: runs depth estimation only and outputs `depth` and a colored preview. Only this step calls the depth model.
 - **ImageXR Depth To Stereo**: runs disparity synthesis only and outputs `stereo`, plus optional outputs — `disocclusion_mask` (the band behind the silhouette where neither eye could find a valid source) and `depth_preview` (the final processed depth used by the warp: hot = near, cool = far, black = invalid). Changing strength, subject_enhance, or mask re-runs only this node — it never triggers the depth model again.
 - **ImageXR Mono To Stereo**: a merged version of the two steps above, with the same outputs as the split nodes. The split nodes are recommended.
+The split path (Mono To Depth → Depth To Stereo) also forwards the normal through the new `depth_normal` DepthSocket output (ignored by other backends).
+- **MoGe normal map**: the MoGe-3 estimator also returns a per-pixel unit normal (H, W, 3) and now uses it to sharpen silhouette transitions in the warp; visible via the DepthResult normal field (ignored by other backends).
+- **depth_processing toggle** (ImageXR Mono To Stereo / Depth To Stereo): turns the stretch + normalize + enhance + bilateral + blur preparation chain on/off. Default off (mostly percentile normalization + optional normal fusion). Turn on if you want the full preparation chain.
 - **ImageXR VR Viewer**: the required output node. Previews the side-by-side stereo image, saves the left/right eye images to `output/imagexr/latest/`, and provides a "Web XR" button.
 
 ## Images and subject
@@ -33,7 +36,7 @@ When both are connected, the mask takes priority, and the output is RGB.
 
 - **model**: depth model weights. The node only lists files that actually exist in the `models/depth/` directory; no default option is provided.
 - **strength** (default 0.006): foreground pop-out magnitude, roughly 0.004 (weak) / 0.006 (medium) / 0.009 (strong), expressed as a fraction of the shorter image dimension.
-- **subject_enhance** (default `low`): subject enhancement, a 3-tier switch with `off` — local stretching plus forehead bump. `low` is subtle (the historical parameters), `medium` stronger, `high` maximal. `off` skips both steps and keeps only normalization, bilateral filtering, and Gaussian smoothing. Legacy boolean values (`true`/`false`) are still accepted and map to `low`/`off`.
+- **subject_enhance** (default `off`): subject enhancement, a 3-tier switch with `off` — local stretching plus forehead bump. `low` is subtle, `medium` stronger, `high` maximal; `off` (default) skips both steps and keeps only normalization, bilateral filtering, and Gaussian smoothing. Legacy boolean values (`true`/`false`) are still accepted and map to `low`/`off`.
 - **pixels_mp** (default 2.0, 0 means no scaling): the working resolution budget (in megapixels) for the depth estimation stage. The image is scaled to this budget before depth estimation; stereo rendering still uses the original size.
 
 ## Depth models
@@ -86,6 +89,8 @@ After running the workflow, click "Web XR" in the `ImageXR VR Viewer` node.
 In perspective (AR) mode, toggle in the headset via the eye icon at the bottom of the screen; the preference is remembered.
 
 Common controls: push the stick forward/back to zoom in/out; pinch-drag the screen; trigger-drag the corner points to scale; right B / left Y to exit.
+
+Tip: the viewer requests a 120 Hz session from Quest 3 (falling back to the default when unsupported) and logs the actual rate from `session.frameRate`; Meta Quest Browser usually presents 72 Hz by default.
 
 ## Inspiration and references
 

@@ -135,7 +135,18 @@ export async function enterImageXR({ left, right, distance = 1.0, passthrough = 
 
   // AR 模式下尝试启用 anchors：屏幕由锚定点钉在现实世界，跟着锚定点
   // 而不是原点重锚定的漂移。设备不支持时 session 照常建立，退回静态 placement。
-  const session = await navigator.xr.requestSession(mode, { optionalFeatures: ["anchors"] });
+  // Quest 3 支持最高 120Hz 会话；Quest 浏览器默认以 72Hz 建会话，先尝试请求 120Hz，
+  // 设备不支持时回退到默认速率（实际生效帧率以 session.frameRate 为准）。
+  let session;
+  try {
+    session = await navigator.xr.requestSession(mode, {
+      optionalFeatures: ["anchors"],
+      frameRate: 120,
+    });
+  } catch (e) {
+    session = await navigator.xr.requestSession(mode, { optionalFeatures: ["anchors"] });
+  }
+  console.log(`[ImageXR] mode=${session.mode} frameRate=${session.frameRate}`);
 
   // 探测设备支持的参考空间：local-floor 失败时回退到 local（y=0 为会话起点，非地面，
   // 竖图底边贴地面的定位退化为横图式的头显高度定位）。

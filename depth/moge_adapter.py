@@ -106,10 +106,12 @@ class MoGeEstimator(DepthEstimator):
             fov_x = 2.0 * math.atan(0.5 / max(fx, 1e-9))
             focal_px = (w / 2.0) / math.tan(fov_x / 2.0)
 
+        normal = output.get("normal")
         return DepthResult(
             depth=depth.float().cpu(),
             focallength_px=focal_px,
             inverse_depth=None,
+            normal=normal.float().cpu() if normal is not None else None,
         )
 
 

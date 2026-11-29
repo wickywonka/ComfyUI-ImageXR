@@ -24,7 +24,7 @@ DEPTH_EXPAND_BAND = 0.20
 # 平滑带宽：带边缘处的斜率从 1 到 FAR 用平滑阶梯过渡，避免可见断层。
 DEPTH_EXPAND_BLEND = 0.10
 # 近距离 pop-out 斜率：d > conv 时实际斜率为该值。
-DEPTH_EXPAND_NEAR = 5.0
+DEPTH_EXPAND_NEAR = 2.5
 # 远距离扩充因子：超出保护带后的斜率。
 DEPTH_EXPAND_FAR = 2.0
 

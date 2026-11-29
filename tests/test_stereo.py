@@ -210,6 +210,18 @@ class FarDisparityTest(unittest.TestCase):
         out = stereo._compress_far_disparity(d, conv)
         self.assertAlmostEqual(float(out[0]), conv, places=6)
 
+    def test_far_slope_unity(self):
+        self.assertEqual(stereo.DEPTH_EXPAND_FAR, 1.0)
+
+    def test_weak_compression_preserves_detail(self):
+        # A bookshelf on a far wall sits at moderate far distance; the weak cap
+        # must leave its local depth nearly intact (near-linear).
+        conv = 0.6
+        u = 0.5
+        out = stereo._compress_far_disparity(torch.tensor([conv - u]), conv)
+        got = conv - float(out[0])
+        self.assertGreater(got, u * 0.97)
+
     def test_synthesize_far_bounded(self):
         image = torch.rand(3, 64, 64)
         z = torch.linspace(0.5, 60.0, 64).view(1, 64).expand(64, 64).contiguous()

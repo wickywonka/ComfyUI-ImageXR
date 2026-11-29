@@ -25,8 +25,9 @@ DEPTH_EXPAND_BAND = 0.20
 DEPTH_EXPAND_BLEND = 0.10
 # 近距离 pop-out 斜率：d > conv 时实际斜率为该值。合并了原整体拉伸的近端增益。
 DEPTH_EXPAND_NEAR = 3.0
-# 远距离扩充因子：超出保护带后的斜率。
-DEPTH_EXPAND_FAR = 2.0
+# 远距离扩充因子：超出保护带后的斜率。1.0 = 不放大（基准斜率 1），
+# >1 拉远、<1 压缩。远端物体（如远墙书架）的局部层次按该斜率保留。
+DEPTH_EXPAND_FAR = 1.0
 
 # 边缘带视差抑制上限：edge_map=1 处仍保留 (1-该值) 的视差。
 # 过低会钉住剪影、损失主体轮廓立体感；过高会放宽背景渗入。隐藏常量。
@@ -35,9 +36,10 @@ EDGE_SUPPRESS_MAX = 0.7
 # 左右眼选中深度差超过该值（归一化单位）计为不一致。隐藏常量。
 CONSISTENCY_BAD_THRESHOLD = 0.3
 
-# 远端视差软上限（归一化单位）：warp 前对 (d-conv) 负分支 tanh 饱和，
-# 限定远端最大视差、提高左右重合率；正分支（近端 pop-out）不受影响。隐藏常量。
-FAR_DISPARITY_LIMIT = 0.35
+# 远端视差安全上限（归一化单位）：warp 前对 (d-conv) 负分支做弱 tanh 压缩。
+# 取值远大于正常远端范围，正常远端近似线性（保留书架等远端层次），
+# 只对极远端轻微饱和；正分支（近端 pop-out）不受影响。隐藏常量。
+FAR_DISPARITY_LIMIT = 3.0
 
 
 
@@ -372,10 +374,11 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
 
 
 def _compress_far_disparity(d: torch.Tensor, convergence: float) -> torch.Tensor:
-    """Soft-limit the far (behind-screen) branch of d-convergence with tanh,
-    leaving the near pop-out branch linear. Caps far disparity for left/right
-    overlap without touching near depth, and absorbs the range-expansion
-    re-centering that otherwise pushes the far field back."""
+    """Gentle safety cap on the far (behind-screen) branch of d-convergence.
+    The tanh knee sits far beyond the normal far range, so ordinary far depth
+    stays near-linear and keeps local structure (e.g. a bookshelf on a far
+    wall); only extreme far is lightly saturated. The near pop-out branch is
+    untouched."""
     delta = d - convergence
     return convergence + torch.where(
         delta >= 0, delta,

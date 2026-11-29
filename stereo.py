@@ -4,10 +4,10 @@ import torch
 import torch.nn.functional as F
 
 try:
-    from .depth_refine import apply_normal_edge, relief_from_normal
+    from .depth_refine import apply_normal_edge, relief_from_normal, relief_from_depth
 except ImportError:
     # 直接 import stereo 时（无父包），使用顶层模块。
-    from depth_refine import apply_normal_edge, relief_from_normal
+    from depth_refine import apply_normal_edge, relief_from_normal, relief_from_depth
 
 MIN_DEPTH_M = 0.02
 
@@ -47,6 +47,10 @@ NORMAL_RELIEF_GAIN = 0.08
 # 起伏符号：MoGe 法线轴向约定若使凸起变凹陷，翻转为 -1。
 NORMAL_RELIEF_SIGN = 1.0
 
+# 深度高通起伏注入幅度（主体带单位）：叠加到全局连续基底上，恢复部件级立体。
+# 仅主体 mask 存在时生效，羽化 mask 保证边界连续。隐藏常量。
+DEPTH_RELIEF_GAIN = 0.6
+
 
 
 
@@ -73,49 +77,17 @@ def _safe_quantile(t: torch.Tensor, q) -> torch.Tensor:
     return torch.quantile(flat, q)
 
 
-def _percentile_depth(z: torch.Tensor, fg: torch.Tensor | None = None) -> torch.Tensor:
+def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
     """Normalize metric depth to [0,1], 1=near 0=far, robust to sky.
 
-    1%-98% percentile stretch: flat scenes collapse to ~0.5 (no parallax),
-    outliers/sky don't compress the subject. With a subject mask the band is
-    taken over the subject region, so the subject's narrow depth range fills
-    [0,1] and its internal relief becomes real disparity. The background keeps
-    the global-scale gradient, re-anchored at the mask boundary so the
-    silhouette step stays at global scale instead of being amplified into a
-    wide disocclusion halo. Without a mask the statistics stay global and the
-    result is clamped to [0,1].
+    1%-98% percentile stretch over the whole image: flat scenes collapse to
+    ~0.5 (no parallax), outliers/sky don't compress the subject. The map is
+    continuous across the silhouette (no mask boundary), so it never creates a
+    jagged contour or an amplified disocclusion halo. Subject relief is added
+    separately as a feathered high-pass (relief_from_depth), not by re-banding.
     """
     src = -torch.log(z)
     q = torch.tensor([0.01, 0.98], device=z.device)
-    subj = fg.bool() if fg is not None else None
-    if subj is not None and subj.sum().item() >= 100:
-        lo, hi = _safe_quantile(src[subj], q)
-        if hi - lo < 1e-4:
-            return torch.full_like(z, 0.5)
-        d_s = (src - lo) / (hi - lo)
-        glo, ghi = _safe_quantile(src, q)
-        m = subj.float().unsqueeze(0).unsqueeze(0)
-        dil = F.max_pool2d(m, 3, stride=1, padding=1)[0, 0] > 0.5
-        ero = -F.max_pool2d(-m, 3, stride=1, padding=1)[0, 0] > 0.5
-        ring_in = subj & ~ero
-        ring_out = ~subj & dil
-        if ghi - glo < 1e-4 or ring_in.sum().item() < 50 or ring_out.sum().item() < 50:
-            return d_s.clamp(max=1.0)
-        # The subject band amplifies internal relief; applying it to the
-        # background would magnify the silhouette step and the background
-        # disparity, widening the disocclusion halo. Keep the background on
-        # the global-scale gradient, offset so the boundary step equals the
-        # global-scale step.
-        g = (src - glo) / (ghi - glo)
-        step = (src[ring_in].mean() - src[ring_out].mean()) / (ghi - glo)
-        offset = d_s[ring_in].mean() - step - g[ring_out].mean()
-        d_bg = g + offset
-        # 1px feather hides segmentation jaggies at the junction; it ramps the
-        # subject side only, since d_s outside the mask is a meaningless
-        # extrapolation.
-        w = F.avg_pool2d(F.pad(m, (1, 1, 1, 1), mode="replicate"), 3, stride=1)[0, 0]
-        d = torch.where(subj, w * d_s + (1.0 - w) * d_bg, d_bg)
-        return d.clamp(max=1.0)
     lo, hi = _safe_quantile(src, q)
     if hi - lo < 1e-4:
         return torch.full_like(z, 0.5)
@@ -441,8 +413,8 @@ def synthesize_stereo(
     """Warp one view into rectified left/right images from metric depth.
 
     Normalized-disparity model:
-      - depth -> robust percentile [0,1] (1=near, 0=far); with a subject mask
-        the band is subject-local so the body's internal relief fills the range
+      - depth -> robust global percentile [0,1] (1=near, 0=far), continuous
+        across the silhouette; subject relief added as a feathered high-pass
       - asymmetric RGB-guided bilateral refine (background-only smoothing; with
         an explicit foreground mask, foreground borrows only from foreground)
       - edge-adaptive Gaussian (interior full smooth, silhouettes keep their
@@ -487,7 +459,11 @@ def synthesize_stereo(
     z = torch.where(torch.isfinite(z), z, torch.full_like(z, max_depth_m))
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
 
-    d = _percentile_depth(z, fg)
+    d = _percentile_depth(z)
+    if fg is not None:
+        depth_relief = relief_from_depth(z, fg)
+        if depth_relief is not None:
+            d = d + DEPTH_RELIEF_GAIN * depth_relief
     if normal is not None and fg is not None:
         relief = relief_from_normal(normal, fg)
         if relief is not None:

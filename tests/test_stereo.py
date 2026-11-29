@@ -230,68 +230,54 @@ class FarDisparityTest(unittest.TestCase):
         self.assertGreater(float(delta.min()), -stereo.FAR_DISPARITY_LIMIT - 1e-5)
 
 
-class SubjectBandTest(unittest.TestCase):
+class DepthReliefTest(unittest.TestCase):
     def _scene(self):
         h = w = 64
         z = torch.linspace(10.0, 50.0, w).view(1, w).expand(h, w).contiguous()
         fg = torch.zeros(h, w, dtype=torch.bool)
         fg[20:44, 20:44] = True
-        z[20:44, 20:44] = torch.linspace(1.0, 1.3, 24).view(1, 24).expand(24, 24)
+        yy, xx = torch.meshgrid(torch.arange(24), torch.arange(24), indexing="ij")
+        bump = torch.exp(-(((xx - 12) ** 2 + (yy - 12) ** 2).float()) / (2 * 5.0 ** 2))
+        z[20:44, 20:44] = 1.3 - 0.3 * bump
         return z, fg
 
-    def test_subject_detail_expanded(self):
+    def test_relief_adds_subject_variation(self):
         z, fg = self._scene()
-        d_sub = stereo._percentile_depth(z, fg)
-        d_glob = stereo._percentile_depth(z)
-        interior = self._interior(fg)
-        span_sub = float(d_sub[interior].max() - d_sub[interior].min())
-        span_glob = float(d_glob[interior].max() - d_glob[interior].min())
-        self.assertGreater(span_sub, 0.8)
-        self.assertLess(span_glob, 0.2)
+        base = stereo._percentile_depth(z)
+        relief = depth_refine.relief_from_depth(z, fg)
+        combined = base + stereo.DEPTH_RELIEF_GAIN * relief
+        interior = fg[8:-8, 8:-8]
+        self.assertGreater(float(combined[8:-8, 8:-8][interior].std()),
+                           float(base[8:-8, 8:-8][interior].std()))
 
-    @staticmethod
-    def _interior(fg):
-        m = fg.float()[None, None]
-        return (-torch.nn.functional.max_pool2d(-m, 3, stride=1, padding=1)[0, 0]) > 0.5
-
-    def test_boundary_step_global_scale(self):
-        # The silhouette step must stay at the global scale; the amplified
-        # subject-band step is what widened the disocclusion halo.
+    def test_relief_fades_outside(self):
         z, fg = self._scene()
-        d = stereo._percentile_depth(z, fg)
-        dg = stereo._percentile_depth(z)
-        m = fg.float()[None, None]
-        dil = torch.nn.functional.max_pool2d(m, 3, stride=1, padding=1)[0, 0] > 0.5
-        dil2 = torch.nn.functional.max_pool2d(dil.float()[None, None], 3, stride=1, padding=1)[0, 0] > 0.5
-        inner = self._interior(fg)          # 1px inside, past the feather
-        outer = dil2 & ~dil                 # 2px outside, past the feather
-        jump = float(d[inner].mean() - d[outer].mean())
-        jump_glob = float(dg[inner].mean() - dg[outer].mean())
-        self.assertGreater(jump, jump_glob * 0.8)
-        self.assertLess(jump, jump_glob * 1.2)
+        relief = depth_refine.relief_from_depth(z, fg)
+        self.assertAlmostEqual(float(relief[0, 0]), 0.0, places=6)
+        self.assertAlmostEqual(float(relief[-1, -1]), 0.0, places=6)
 
-    def test_no_mask_unchanged(self):
+    def test_boundary_not_amplified(self):
+        # The continuous base + feathered relief must not create a silhouette
+        # cliff larger than the global map's own step (no halo / jaggies).
+        z, fg = self._scene()
+        base = stereo._percentile_depth(z)
+        relief = depth_refine.relief_from_depth(z, fg)
+        combined = base + stereo.DEPTH_RELIEF_GAIN * relief
+        def maxgrad(t):
+            return max(float((t[:, 1:] - t[:, :-1]).abs().max()),
+                       float((t[1:, :] - t[:-1, :]).abs().max()))
+        self.assertLess(maxgrad(combined), maxgrad(base) * 2.0 + 0.05)
+
+    def test_no_mask_none(self):
         z, _ = self._scene()
-        self.assertTrue(torch.equal(stereo._percentile_depth(z),
-                                    stereo._percentile_depth(z, None)))
+        self.assertIsNone(depth_refine.relief_from_depth(z, None))
 
-    def test_background_gradient_kept(self):
-        z, fg = self._scene()
-        bg = stereo._percentile_depth(z, fg)[~fg]
-        bg_glob = stereo._percentile_depth(z)[~fg]
-        self.assertLess(float(bg.min()), 0.0)
-        span = float(bg.max() - bg.min())
-        span_glob = float(bg_glob.max() - bg_glob.min())
-        self.assertGreater(span, span_glob * 0.9)
-        self.assertLess(span, span_glob * 1.1)
-
-    def test_flat_subject_collapses(self):
+    def test_flat_subject_none(self):
         z = torch.full((64, 64), 5.0)
         fg = torch.zeros(64, 64, dtype=torch.bool)
         fg[20:44, 20:44] = True
         z[fg] = 1.2
-        d = stereo._percentile_depth(z, fg)
-        self.assertTrue(torch.allclose(d, torch.full_like(d, 0.5)))
+        self.assertIsNone(depth_refine.relief_from_depth(z, fg))
 
 
 class ReliefTest(unittest.TestCase):

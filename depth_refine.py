@@ -107,3 +107,38 @@ def relief_from_normal(normal: torch.Tensor | None, mask: torch.Tensor | None = 
     vals = detail[mask.bool()] if mask is not None else detail.reshape(-1)
     scale = vals.std().clamp(min=1e-6) if vals.numel() > 0 else torch.ones((), device=detail.device)
     return detail / scale
+
+
+def relief_from_depth(z: torch.Tensor, mask: torch.Tensor | None,
+                      hp_sigma: float | None = None) -> torch.Tensor | None:
+    """Subject relief as a high-pass of the subject-band normalized depth.
+
+    The base depth stays global and continuous (no mask boundary), so adding
+    this detail cannot create a silhouette cliff or jagged contour. The
+    subject's narrow band is stretched to [0,1], high-passed to keep part-scale
+    relief, and multiplied by a feathered mask so it fades to zero at the
+    boundary. Amplitude is in subject-band units (not std-normalized).
+    None when the mask is too small or the subject band is flat.
+    """
+    if mask is None:
+        return None
+    subj = mask.bool()
+    if subj.sum().item() < 100:
+        return None
+    src = -torch.log(z.clamp(min=1e-3))
+    vals = src[subj]
+    if vals.numel() > (1 << 23):
+        vals = vals[:: (vals.numel() + (1 << 23) - 1) // (1 << 23)]
+    lo, hi = torch.quantile(vals, torch.tensor([0.01, 0.98], device=z.device))
+    if hi - lo < 1e-4:
+        return None
+    d_s = (src - lo) / (hi - lo)
+    h, w = z.shape
+    sigma = hp_sigma if hp_sigma is not None else max(3.0, min(h, w) / 32.0)
+    # Masked normalized blur: borrow only from subject pixels so the amplified
+    # background extrapolation never leaks into the relief at the boundary.
+    m = subj.float()
+    blur_s = _gauss_blur(d_s * m, sigma) / _gauss_blur(m, sigma).clamp(min=1e-4)
+    detail = (d_s - blur_s) * m
+    feather = _gauss_blur(m, 2.0).clamp(0.0, 1.0)
+    return detail * feather

@@ -142,5 +142,22 @@ class WarpReachTest(unittest.TestCase):
         self._assert_same(part, glob)
 
 
+class EdgeSuppressTest(unittest.TestCase):
+    def test_constant_retains_parallax(self):
+        self.assertGreater(stereo.EDGE_SUPPRESS_MAX, 0.0)
+        self.assertLess(stereo.EDGE_SUPPRESS_MAX, 1.0)
+
+    def test_full_edge_map_still_shifts(self):
+        # Even fully suppressed edges keep (1 - EDGE_SUPPRESS_MAX) of the shift,
+        # so the silhouette is not pinned flat.
+        h, w = 32, 64
+        d = torch.linspace(0, 1, w).view(1, w).expand(h, w).contiguous()
+        image = torch.rand(3, h, w)
+        edgeW = stereo._edge_fade(w, d.device)
+        left, right, _ = stereo._warp_eyes(
+            image, d, 0.02, 0.5, edgeW, edge_map=torch.ones(h, w))
+        self.assertFalse(torch.equal(left, right))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

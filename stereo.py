@@ -28,6 +28,10 @@ DEPTH_EXPAND_NEAR = 2.5
 # 远距离扩充因子：超出保护带后的斜率。
 DEPTH_EXPAND_FAR = 2.0
 
+# 边缘带视差抑制上限：edge_map=1 处仍保留 (1-该值) 的视差。
+# 过低会钉住剪影、损失主体轮廓立体感；过高会放宽背景渗入。隐藏常量。
+EDGE_SUPPRESS_MAX = 0.7
+
 
 
 
@@ -323,7 +327,7 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     # get disproportionately larger physical shifts.
     span = min(h, w)
     a = 0.5 * strength * span * (d - conv) * edgeW.view(1, w)   # (H, W)
-    a = a * (1.0 - 0.95 * edge_map)
+    a = a * (1.0 - EDGE_SUPPRESS_MAX * edge_map)
 
     u = torch.arange(w, device=device)
     a_flat = a.reshape(-1)

@@ -243,10 +243,32 @@ class SubjectBandTest(unittest.TestCase):
         z, fg = self._scene()
         d_sub = stereo._percentile_depth(z, fg)
         d_glob = stereo._percentile_depth(z)
-        span_sub = float(d_sub[fg].max() - d_sub[fg].min())
-        span_glob = float(d_glob[fg].max() - d_glob[fg].min())
+        interior = self._interior(fg)
+        span_sub = float(d_sub[interior].max() - d_sub[interior].min())
+        span_glob = float(d_glob[interior].max() - d_glob[interior].min())
         self.assertGreater(span_sub, 0.8)
         self.assertLess(span_glob, 0.2)
+
+    @staticmethod
+    def _interior(fg):
+        m = fg.float()[None, None]
+        return (-torch.nn.functional.max_pool2d(-m, 3, stride=1, padding=1)[0, 0]) > 0.5
+
+    def test_boundary_step_global_scale(self):
+        # The silhouette step must stay at the global scale; the amplified
+        # subject-band step is what widened the disocclusion halo.
+        z, fg = self._scene()
+        d = stereo._percentile_depth(z, fg)
+        dg = stereo._percentile_depth(z)
+        m = fg.float()[None, None]
+        dil = torch.nn.functional.max_pool2d(m, 3, stride=1, padding=1)[0, 0] > 0.5
+        dil2 = torch.nn.functional.max_pool2d(dil.float()[None, None], 3, stride=1, padding=1)[0, 0] > 0.5
+        inner = self._interior(fg)          # 1px inside, past the feather
+        outer = dil2 & ~dil                 # 2px outside, past the feather
+        jump = float(d[inner].mean() - d[outer].mean())
+        jump_glob = float(dg[inner].mean() - dg[outer].mean())
+        self.assertGreater(jump, jump_glob * 0.8)
+        self.assertLess(jump, jump_glob * 1.2)
 
     def test_no_mask_unchanged(self):
         z, _ = self._scene()
@@ -256,8 +278,12 @@ class SubjectBandTest(unittest.TestCase):
     def test_background_gradient_kept(self):
         z, fg = self._scene()
         bg = stereo._percentile_depth(z, fg)[~fg]
+        bg_glob = stereo._percentile_depth(z)[~fg]
         self.assertLess(float(bg.min()), 0.0)
-        self.assertGreater(float(bg.max() - bg.min()), 0.5)
+        span = float(bg.max() - bg.min())
+        span_glob = float(bg_glob.max() - bg_glob.min())
+        self.assertGreater(span, span_glob * 0.9)
+        self.assertLess(span, span_glob * 1.1)
 
     def test_flat_subject_collapses(self):
         z = torch.full((64, 64), 5.0)

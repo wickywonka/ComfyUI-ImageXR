@@ -79,9 +79,11 @@ def _percentile_depth(z: torch.Tensor, fg: torch.Tensor | None = None) -> torch.
     1%-98% percentile stretch: flat scenes collapse to ~0.5 (no parallax),
     outliers/sky don't compress the subject. With a subject mask the band is
     taken over the subject region, so the subject's narrow depth range fills
-    [0,1] and its internal relief becomes real disparity; the background is
-    allowed to extrapolate below 0 to keep its own gradient. Without a mask
-    the statistics stay global and the result is clamped to [0,1].
+    [0,1] and its internal relief becomes real disparity. The background keeps
+    the global-scale gradient, re-anchored at the mask boundary so the
+    silhouette step stays at global scale instead of being amplified into a
+    wide disocclusion halo. Without a mask the statistics stay global and the
+    result is clamped to [0,1].
     """
     src = -torch.log(z)
     q = torch.tensor([0.01, 0.98], device=z.device)
@@ -90,8 +92,30 @@ def _percentile_depth(z: torch.Tensor, fg: torch.Tensor | None = None) -> torch.
         lo, hi = _safe_quantile(src[subj], q)
         if hi - lo < 1e-4:
             return torch.full_like(z, 0.5)
-        d = (src - lo) / (hi - lo)
-        return d.clamp(max=1.0)        # background recedes below 0, gradient kept
+        d_s = (src - lo) / (hi - lo)
+        glo, ghi = _safe_quantile(src, q)
+        m = subj.float().unsqueeze(0).unsqueeze(0)
+        dil = F.max_pool2d(m, 3, stride=1, padding=1)[0, 0] > 0.5
+        ero = -F.max_pool2d(-m, 3, stride=1, padding=1)[0, 0] > 0.5
+        ring_in = subj & ~ero
+        ring_out = ~subj & dil
+        if ghi - glo < 1e-4 or ring_in.sum().item() < 50 or ring_out.sum().item() < 50:
+            return d_s.clamp(max=1.0)
+        # The subject band amplifies internal relief; applying it to the
+        # background would magnify the silhouette step and the background
+        # disparity, widening the disocclusion halo. Keep the background on
+        # the global-scale gradient, offset so the boundary step equals the
+        # global-scale step.
+        g = (src - glo) / (ghi - glo)
+        step = (src[ring_in].mean() - src[ring_out].mean()) / (ghi - glo)
+        offset = d_s[ring_in].mean() - step - g[ring_out].mean()
+        d_bg = g + offset
+        # 1px feather hides segmentation jaggies at the junction; it ramps the
+        # subject side only, since d_s outside the mask is a meaningless
+        # extrapolation.
+        w = F.avg_pool2d(F.pad(m, (1, 1, 1, 1), mode="replicate"), 3, stride=1)[0, 0]
+        d = torch.where(subj, w * d_s + (1.0 - w) * d_bg, d_bg)
+        return d.clamp(max=1.0)
     lo, hi = _safe_quantile(src, q)
     if hi - lo < 1e-4:
         return torch.full_like(z, 0.5)

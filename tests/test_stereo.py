@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import torch
 
 import stereo
+import depth_refine
 
 
 class SafeQuantileTest(unittest.TestCase):
@@ -51,6 +52,40 @@ class SafeQuantileTest(unittest.TestCase):
     def test_auto_max_depth_m_large(self):
         z = torch.full((5000, 4000), 10.0)
         self.assertAlmostEqual(stereo.auto_max_depth_m(z), 10.0, places=4)
+
+
+class NormalEdgeTest(unittest.TestCase):
+    def test_none_unchanged(self):
+        edge = torch.rand(32, 32)
+        self.assertTrue(torch.equal(depth_refine.apply_normal_edge(edge, None), edge))
+
+    def test_flat_normal_no_uniform_bias(self):
+        # Unit normals all pointing the same way: no direction change anywhere,
+        # so the edge map must come back exactly as it went in.
+        edge = torch.zeros(32, 32)
+        normal = torch.zeros(32, 32, 3)
+        normal[..., 2] = 1.0
+        out = depth_refine.apply_normal_edge(edge, normal)
+        self.assertTrue(torch.equal(out, edge))
+
+    def test_step_normal_localized(self):
+        # Vertical direction step at column 32: enhancement must sit on the
+        # step and stay zero far from it.
+        h = w = 64
+        normal = torch.zeros(h, w, 3)
+        normal[:, :32, 2] = 1.0
+        normal[:, 32:, 0] = 1.0
+        edge = torch.zeros(h, w)
+        out = depth_refine.apply_normal_edge(edge, normal)
+        self.assertGreater(float(out.max()), 0.0)
+        self.assertEqual(float(out[:, :16].max()), 0.0)
+        self.assertEqual(float(out[:, 48:].max()), 0.0)
+
+    def test_nan_normal_safe(self):
+        normal = torch.full((32, 32, 3), float("nan"))
+        edge = torch.rand(32, 32)
+        out = depth_refine.apply_normal_edge(edge, normal)
+        self.assertTrue(torch.isfinite(out).all())
 
 
 if __name__ == "__main__":

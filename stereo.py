@@ -67,15 +67,26 @@ def _safe_quantile(t: torch.Tensor, q) -> torch.Tensor:
     return torch.quantile(flat, q)
 
 
-def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
-    """Normalize (clamped) metric depth to [0,1], 1=near 0=far, robust to sky.
+def _percentile_depth(z: torch.Tensor, fg: torch.Tensor | None = None) -> torch.Tensor:
+    """Normalize metric depth to [0,1], 1=near 0=far, robust to sky.
 
-    1%-98% percentile stretch over the whole image: flat scenes collapse to ~0.5
-    (no parallax), outliers/sky don't compress the subject. Statistics stay
-    global so the background keeps its own depth gradient.
+    1%-98% percentile stretch: flat scenes collapse to ~0.5 (no parallax),
+    outliers/sky don't compress the subject. With a subject mask the band is
+    taken over the subject region, so the subject's narrow depth range fills
+    [0,1] and its internal relief becomes real disparity; the background is
+    allowed to extrapolate below 0 to keep its own gradient. Without a mask
+    the statistics stay global and the result is clamped to [0,1].
     """
     src = -torch.log(z)
-    lo, hi = _safe_quantile(src, torch.tensor([0.01, 0.98], device=z.device))
+    q = torch.tensor([0.01, 0.98], device=z.device)
+    subj = fg.bool() if fg is not None else None
+    if subj is not None and subj.sum().item() >= 100:
+        lo, hi = _safe_quantile(src[subj], q)
+        if hi - lo < 1e-4:
+            return torch.full_like(z, 0.5)
+        d = (src - lo) / (hi - lo)
+        return d.clamp(max=1.0)        # background recedes below 0, gradient kept
+    lo, hi = _safe_quantile(src, q)
     if hi - lo < 1e-4:
         return torch.full_like(z, 0.5)
     d = (src - lo) / (hi - lo)        # larger src = nearer
@@ -400,7 +411,8 @@ def synthesize_stereo(
     """Warp one view into rectified left/right images from metric depth.
 
     Normalized-disparity model:
-      - depth -> robust percentile [0,1] (1=near, 0=far)
+      - depth -> robust percentile [0,1] (1=near, 0=far); with a subject mask
+        the band is subject-local so the body's internal relief fills the range
       - asymmetric RGB-guided bilateral refine (background-only smoothing; with
         an explicit foreground mask, foreground borrows only from foreground)
       - edge-adaptive Gaussian (interior full smooth, silhouettes keep their
@@ -445,7 +457,7 @@ def synthesize_stereo(
     z = torch.where(torch.isfinite(z), z, torch.full_like(z, max_depth_m))
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
 
-    d = _percentile_depth(z)
+    d = _percentile_depth(z, fg)
     if depth_processing:
         d = _asym_bilateral(d, image, fg=fg)
         edge_map0 = _edge_suppress(d)

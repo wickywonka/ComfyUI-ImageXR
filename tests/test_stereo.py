@@ -230,5 +230,43 @@ class FarDisparityTest(unittest.TestCase):
         self.assertGreater(float(delta.min()), -stereo.FAR_DISPARITY_LIMIT - 1e-5)
 
 
+class SubjectBandTest(unittest.TestCase):
+    def _scene(self):
+        h = w = 64
+        z = torch.linspace(10.0, 50.0, w).view(1, w).expand(h, w).contiguous()
+        fg = torch.zeros(h, w, dtype=torch.bool)
+        fg[20:44, 20:44] = True
+        z[20:44, 20:44] = torch.linspace(1.0, 1.3, 24).view(1, 24).expand(24, 24)
+        return z, fg
+
+    def test_subject_detail_expanded(self):
+        z, fg = self._scene()
+        d_sub = stereo._percentile_depth(z, fg)
+        d_glob = stereo._percentile_depth(z)
+        span_sub = float(d_sub[fg].max() - d_sub[fg].min())
+        span_glob = float(d_glob[fg].max() - d_glob[fg].min())
+        self.assertGreater(span_sub, 0.8)
+        self.assertLess(span_glob, 0.2)
+
+    def test_no_mask_unchanged(self):
+        z, _ = self._scene()
+        self.assertTrue(torch.equal(stereo._percentile_depth(z),
+                                    stereo._percentile_depth(z, None)))
+
+    def test_background_gradient_kept(self):
+        z, fg = self._scene()
+        bg = stereo._percentile_depth(z, fg)[~fg]
+        self.assertLess(float(bg.min()), 0.0)
+        self.assertGreater(float(bg.max() - bg.min()), 0.5)
+
+    def test_flat_subject_collapses(self):
+        z = torch.full((64, 64), 5.0)
+        fg = torch.zeros(64, 64, dtype=torch.bool)
+        fg[20:44, 20:44] = True
+        z[fg] = 1.2
+        d = stereo._percentile_depth(z, fg)
+        self.assertTrue(torch.allclose(d, torch.full_like(d, 0.5)))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

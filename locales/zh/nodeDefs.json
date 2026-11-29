@@ -28,6 +28,10 @@
       "2": {
         "name": "法线",
         "tooltip": "MoGe 输出的逐像素单位法线（H, W, 3）。可连接到 ImageXR Depth To Stereo 的 depth_normal 以增强边缘细节。"
+      },
+      "3": {
+        "name": "法线预览",
+        "tooltip": "法线图预览（RGB = 法线×0.5+0.5）：正面朝相机 = 蓝色。后端无法线时为黑图。"
       }
     },
     "mainNodeSpecific": {}
@@ -58,7 +62,7 @@
       },
       "depth_processing": {
         "name": "深度处理",
-        "tooltip": "开关拉伸 + bilateral + 边缘自适应平滑的预处理链；关闭时只保留 percentile 归一化与 normal 融合。"
+        "tooltip": "开关 bilateral + 边缘自适应平滑的预处理链；关闭时只保留 percentile 归一化与 normal 融合。"
       },
       "range_expand": {
         "name": "范围扩展",
@@ -107,7 +111,7 @@
       },
       "depth_processing": {
         "name": "深度处理",
-        "tooltip": "开关拉伸 + bilateral + 边缘自适应平滑的预处理链；关闭时只保留 percentile 归一化与 normal 融合。"
+        "tooltip": "开关 bilateral + 边缘自适应平滑的预处理链；关闭时只保留 percentile 归一化与 normal 融合。"
       },
       "range_expand": {
         "name": "范围扩展",

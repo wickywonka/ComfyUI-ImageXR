@@ -27,7 +27,7 @@ DEPTH_EXPAND_BLEND = 0.10
 DEPTH_EXPAND_NEAR = 3.0
 # 远距离扩充因子：超出保护带后的斜率。1.0 = 不放大（基准斜率 1），
 # >1 拉远、<1 压缩。远端物体（如远墙书架）的局部层次按该斜率保留。
-DEPTH_EXPAND_FAR = 1.0
+DEPTH_EXPAND_FAR = 0.8
 
 # 边缘带视差抑制上限：edge_map=1 处仍保留 (1-该值) 的视差。
 # 过低会钉住剪影、损失主体轮廓立体感；过高会放宽背景渗入。隐藏常量。
@@ -37,9 +37,9 @@ EDGE_SUPPRESS_MAX = 0.7
 CONSISTENCY_BAD_THRESHOLD = 0.3
 
 # 远端视差安全上限（归一化单位）：warp 前对 (d-conv) 负分支做弱 tanh 压缩。
-# 取值远大于正常远端范围，正常远端近似线性（保留书架等远端层次），
-# 只对极远端轻微饱和；正分支（近端 pop-out）不受影响。隐藏常量。
-FAR_DISPARITY_LIMIT = 3.0
+# 取值大于正常远端范围，正常远端近似线性（保留书架等远端层次），
+# 只对极远端渐进饱和；正分支（近端 pop-out）不受影响。隐藏常量。
+FAR_DISPARITY_LIMIT = 2.0
 
 
 

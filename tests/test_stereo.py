@@ -210,8 +210,8 @@ class FarDisparityTest(unittest.TestCase):
         out = stereo._compress_far_disparity(d, conv)
         self.assertAlmostEqual(float(out[0]), conv, places=6)
 
-    def test_far_slope_unity(self):
-        self.assertEqual(stereo.DEPTH_EXPAND_FAR, 1.0)
+    def test_far_slope_value(self):
+        self.assertEqual(stereo.DEPTH_EXPAND_FAR, 0.8)
 
     def test_weak_compression_preserves_detail(self):
         # A bookshelf on a far wall sits at moderate far distance; the weak cap

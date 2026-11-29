@@ -32,6 +32,9 @@ DEPTH_EXPAND_FAR = 2.0
 # 过低会钉住剪影、损失主体轮廓立体感；过高会放宽背景渗入。隐藏常量。
 EDGE_SUPPRESS_MAX = 0.7
 
+# 左右眼选中深度差超过该值（归一化单位）计为不一致。隐藏常量。
+CONSISTENCY_BAD_THRESHOLD = 0.3
+
 
 
 
@@ -467,7 +470,7 @@ def synthesize_stereo(
     depth_diff = (masks["left_depth"] - masks["right_depth"]).abs()
     if both_valid.sum() > 0:
         consistency_mean = float(depth_diff[both_valid].mean())
-        consistency_bad_pct = float((depth_diff[both_valid] > 0.3).float().mean() * 100.0)
+        consistency_bad_pct = float((depth_diff[both_valid] > CONSISTENCY_BAD_THRESHOLD).float().mean() * 100.0)
     else:
         consistency_mean = 0.0
         consistency_bad_pct = 100.0

@@ -17,7 +17,7 @@ A ready-made workflow (depth estimation + stereo synthesis + VR viewer, with a d
 This custom node pack provides four nodes:
 
 - **ImageXR Mono To Depth**: runs depth estimation only and outputs `depth` and a colored preview. Only this step calls the depth model.
-- **ImageXR Depth To Stereo**: runs disparity synthesis only and outputs `stereo` (plus an optional `disocclusion_mask` output — the band behind the silhouette where neither eye could find a valid source). Changing strength, subject_enhance, or mask re-runs only this node — it never triggers the depth model again.
+- **ImageXR Depth To Stereo**: runs disparity synthesis only and outputs `stereo`, plus optional outputs — `disocclusion_mask` (the band behind the silhouette where neither eye could find a valid source) and `depth_preview` (the final processed depth used by the warp: hot = near, cool = far, black = invalid). Changing strength, subject_enhance, or mask re-runs only this node — it never triggers the depth model again.
 - **ImageXR Mono To Stereo**: a merged version of the two steps above, with the same outputs as the split nodes. The split nodes are recommended.
 - **ImageXR VR Viewer**: the required output node. Previews the side-by-side stereo image, saves the left/right eye images to `output/imagexr/latest/`, and provides a "Web XR" button.
 
@@ -32,7 +32,7 @@ When both are connected, the mask takes priority, and the output is RGB.
 ## Parameters
 
 - **model**: depth model weights. The node only lists files that actually exist in the `models/depth/` directory; no default option is provided.
-- **strength** (default 0.018): foreground pop-out magnitude, roughly 0.007 (weak) / 0.010 (medium) / 0.018 (strong).
+- **strength** (default 0.006): foreground pop-out magnitude, roughly 0.004 (weak) / 0.006 (medium) / 0.009 (strong), expressed as a fraction of the shorter image dimension.
 - **subject_enhance** (default `low`): subject enhancement, a 3-tier switch with `off` — local stretching plus forehead bump. `low` is subtle (the historical parameters), `medium` stronger, `high` maximal. `off` skips both steps and keeps only normalization, bilateral filtering, and Gaussian smoothing. Legacy boolean values (`true`/`false`) are still accepted and map to `low`/`off`.
 - **pixels_mp** (default 2.0, 0 means no scaling): the working resolution budget (in megapixels) for the depth estimation stage. The image is scaled to this budget before depth estimation; stereo rendering still uses the original size.
 

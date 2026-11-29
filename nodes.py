@@ -89,6 +89,30 @@ def _depth_preview(depth: torch.Tensor) -> torch.Tensor:
     return rgb.permute(2, 0, 1).contiguous()
 
 
+def _processed_depth_preview(depth: torch.Tensor, invalid: torch.Tensor) -> torch.Tensor:
+    """Color preview of the final processed depth (what the warp actually uses).
+
+    The final depth is not pinned in [0, 1] (range expansion can push values
+    below 0 / above 1), so display uses the 0.5%-99.5% finite percentile band
+    with hot = near / cool = far — the same display mapping as the raw metric
+    preview, rendered on the processed depth. `invalid` marks pixels invalid
+    in the raw metric depth; those pixels are colored black.
+    """
+    d = depth.float()
+    valid = ~invalid.to(d.device).bool()
+    vals = d[valid]
+    if vals.numel() == 0:
+        return torch.zeros(3, *d.shape)
+    lo, hi = torch.quantile(vals, torch.tensor([0.005, 0.995], device=d.device))
+    if hi - lo < 1e-6:
+        hi = lo + 1e-6
+    t = (d - lo) / (hi - lo)
+    t = torch.where(valid, t, torch.zeros_like(t)).clamp_(0.0, 1.0)
+    rgb = _jet(t)
+    rgb = torch.where((~valid).unsqueeze(-1), torch.zeros_like(rgb), rgb)
+    return rgb.permute(2, 0, 1).contiguous()
+
+
 def _save_png(t: torch.Tensor, path: str) -> str:
     arr = (t.permute(1, 2, 0).cpu().numpy() * 255.0)
     arr = np.round(np.clip(arr, 0, 255)).astype(np.uint8)
@@ -326,9 +350,9 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                                                 "RGBA images are kept as-is; otherwise pass a mask input."),
                 DepthSocket.Input("depth", tooltip="Metric depth payload from ImageXR Mono To Depth."),
                 io.Float.Input(
-                    "strength", default=0.018, min=0.002, max=0.030, step=0.001,
-                    tooltip="Max disparity as a fraction of image width. "
-                            "0.007 weak / 0.010 mid / 0.018 strong.",
+                    "strength", default=0.006, min=0.002, max=0.030, step=0.001,
+                    tooltip="Max disparity as a fraction of the shorter image dimension. "
+                            "0.004 weak / 0.006 mid / 0.009 strong.",
                 ),
                 io.Combo.Input(
                     "subject_enhance", options=list(SUBJECT_ENHANCE_TIERS), default="low",
@@ -355,17 +379,24 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                     tooltip="Exposed band behind the silhouette: 1.0 = no valid source found "
                             "(nothing to sample; e.g. for background fill).",
                 ),
+                io.Image.Output(
+                    "depth_preview",
+                    display_name="Final Depth Preview",
+                    tooltip="Color preview of the final processed depth (post normalization, "
+                            "stretch and smoothing, what the warp actually uses): "
+                            "hot = near, cool = far, black = invalid.",
+                ),
             ],
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, depth, mask=None, strength=0.018, subject_enhance="low"):
+    def fingerprint_inputs(cls, image, depth, mask=None, strength=0.006, subject_enhance="low"):
         # Connected inputs (image/depth/mask) are skipped by the framework;
         # only the widgets that change the render need to be fingerprinted.
         return [strength, _enhance_tier(subject_enhance)]
 
     @classmethod
-    def execute(cls, image, depth, mask=None, strength=0.018, subject_enhance="low", depth_curve="log") -> io.NodeOutput:
+    def execute(cls, image, depth, mask=None, strength=0.006, subject_enhance="low", depth_curve="log") -> io.NodeOutput:
         stereo, meta = _synthesize_stereo(image, depth, mask, strength, subject_enhance, depth_curve)
         status = f"strength {strength:.3f} · conv {meta['convergence']:.2f}(auto) · far {meta['max_depth_m']:.1f}m(auto)"
         tier = _enhance_tier(subject_enhance)
@@ -378,8 +409,10 @@ class ImageXR_DepthToStereo(io.ComfyNode):
         if meta["alpha_composite"]:
             status += " · alpha"
         mask_out = _disocclusion_mask(meta)
+        invalid = ~torch.isfinite(depth)
+        depth_preview = _processed_depth_preview(meta["final_depth"], invalid).cpu()
         return io.NodeOutput(
-            _img(stereo), mask_out,
+            _img(stereo), mask_out, _img(depth_preview),
             ui=ui.PreviewText(status + _status_extra(meta)),
         )
 
@@ -413,9 +446,9 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                                                 "RGBA images are kept as-is; otherwise pass a mask input."),
                 *_model_combo(),
                 io.Float.Input(
-                    "strength", default=0.018, min=0.002, max=0.030, step=0.001,
-                    tooltip="Max disparity as a fraction of image width. "
-                            "0.007 weak / 0.010 mid / 0.018 strong.",
+                    "strength", default=0.006, min=0.002, max=0.030, step=0.001,
+                    tooltip="Max disparity as a fraction of the shorter image dimension. "
+                            "0.004 weak / 0.006 mid / 0.009 strong.",
                 ),
                 io.Combo.Input(
                     "subject_enhance", options=list(SUBJECT_ENHANCE_TIERS), default="low",

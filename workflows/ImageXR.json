@@ -98,11 +98,11 @@
         "Node name for S&R": "ImageXR_DepthToStereo"
       },
       "widgets_values": [
-        0.018,
+        0.006,
         "low"
       ],
       "widgets_values_named": {
-        "strength": 0.018,
+        "strength": 0.006,
         "subject_enhance": "low"
       }
     },

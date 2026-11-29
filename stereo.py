@@ -5,10 +5,22 @@ import torch.nn.functional as F
 
 MIN_DEPTH_M = 0.02
 
-# 整体推深：在 bilateral 前把所有归一化深度值平移 -DEPTH_PUSH_BACK。
-# 屏幕平面不动（convergence 不变），形状中的相对距离（nearest↔farthest）保持不变，
-# 整体内容向里推——让整张图像贴近屏幕平面后方。隐藏的固定值，不暴露为节点输入。
-DEPTH_PUSH_BACK = 0.15
+# 整体推深：range 扩充后、warp 前，把所有归一化深度值平移 -DEPTH_PUSH_BACK。
+# 屏幕平面不动（convergence 不变），整体内容稍微向里推——让图像略贴近屏幕平面后方，
+# 同时保留足够的近端 pop-out 幅度。隐藏的固定值，不暴露为节点输入。
+DEPTH_PUSH_BACK = 0.05
+
+# 总深度范围扩充：在收敛平面（屏幕平面）上把深度分布拉宽——近距离（pop-out）扩充、
+# 中距离保持 slope 1（不拉伸），远距离按更激进的斜率拉远。屏幕平面位置不变。
+# 隐藏常量，不暴露为节点输入。
+# 中距离保护带半径（归一化单位）：conv 以下 0.20 内 slope = 1，超出后以 FAR 拉远。
+DEPTH_EXPAND_BAND = 0.20
+# 平滑带宽：带边缘处的斜率从 1 到 FAR 用平滑阶梯过渡，避免可见断层。
+DEPTH_EXPAND_BLEND = 0.10
+# 近距离 pop-out 斜率：d > conv 时实际斜率为该值。
+DEPTH_EXPAND_NEAR = 5.0
+# 远距离扩充因子：超出保护带后的斜率。
+DEPTH_EXPAND_FAR = 5.0
 
 
 # 主体增强档位：low 为当前（历史）参数。medium/high 按档位递增增益。
@@ -82,6 +94,17 @@ def _percentile_depth(z: torch.Tensor, curve: str = "log") -> torch.Tensor:
     return d.clamp_(0.0, 1.0)
 
 
+# 整体范围拉伸：全图 normalized d∈[0,1] 的斜率随近端增大（远端 0.5x → 近端 1.5x）。
+# 隐藏常量，不暴露为节点输入。越近的深度差越被加宽。
+OVERALL_STRETCH_GAIN = 2.0
+
+def _overall_stretch(d: torch.Tensor) -> torch.Tensor:
+    """近端越大的斜率：out = (d + G * d^2 / 2) / (1 + G / 2)，
+    d=0→0、d=1→1，斜率在 d=0 处为 1/(1+G/2)、d=1 处为 (1+G)/(1+G/2)（G 为模块常量 OVERALL_STRETCH_GAIN）。"""
+    g = OVERALL_STRETCH_GAIN
+    return (d + g * d * d * 0.5) / (1.0 + g * 0.5)
+
+
 def _local_subject_stretch(d: torch.Tensor, fg: torch.Tensor | None = None, low_thresh: float = 0.5,
                          out_lo: float = 0.35, out_hi: float = 1.0,
                          gain: float = 1.40) -> torch.Tensor:
@@ -113,10 +136,12 @@ def _local_subject_stretch(d: torch.Tensor, fg: torch.Tensor | None = None, low_
             break
         gain_eff *= 0.75
         t = 0.5 + (t_base - 0.5) * gain_eff
-    out = d.clone()
     t = t.clamp(0.0, 1.0)
+    out = d.clone()
+    # 主体内部完全展开拉伸，再以较软的过渡带融入背景，避免硬切断产生一环环断层。
     out[mask] = out_lo + (out_hi - out_lo) * t
-    return out
+    edge = _smoothstep(d, low_thresh - 0.02, low_thresh + 0.02)
+    return d * (1.0 - edge) + out * edge
 
 
 def _frontal_bump(d: torch.Tensor, fg: torch.Tensor | None = None, low_thresh: float = 0.5,
@@ -159,7 +184,7 @@ def _frontal_bump(d: torch.Tensor, fg: torch.Tensor | None = None, low_thresh: f
     bump = amp * torch.exp(-((xx - cx) ** 2 / (2 * sx ** 2) + (yy - cy) ** 2 / (2 * sy ** 2)))
     out = d.clone()
     out[mask] = d[mask] + (d[mask] - lo_ref) * bump[mask]
-    return out.clamp(0.0, 1.0)
+    return out.clamp(min=0.0)
 
 
 def auto_max_depth_m(depth: torch.Tensor) -> float:
@@ -402,7 +427,10 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     if edge_map is None:
         edge_map = _edge_suppress(d)
     # Signed left-eye offset (eye_sign=-1); the right eye is its exact negation.
-    a = 0.5 * strength * w * (d - conv) * edgeW.view(1, w)   # (H, W)
+    # Fraction is taken of the shorter dimension so landscape images do not
+    # get disproportionately larger physical shifts.
+    span = min(h, w)
+    a = 0.5 * strength * span * (d - conv) * edgeW.view(1, w)   # (H, W)
     a = a * (1.0 - 0.95 * edge_map)
     reach = int(a.abs().max().item()) + 2
     T = 2 * reach + 1
@@ -451,7 +479,7 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
 def synthesize_stereo(
     image: torch.Tensor,
     depth: torch.Tensor,
-    strength: float = 0.010,
+    strength: float = 0.006,
     convergence: float | None = None,
     max_depth_m: float | None = None,
     fg: torch.Tensor | None = None,
@@ -462,6 +490,7 @@ def synthesize_stereo(
 
     Normalized-disparity model:
       - depth -> robust percentile [0,1] (1=near, 0=far)
+      - overall range stretch (nearer regions get larger slope, whole image)
       - subject-local stretch (interior gradient spreads over [lo, 1.0],
         plus a gain curve amplifying mid-range slope)
       - frontal-portrait elliptical bump (face/chest relief, skipped for
@@ -471,16 +500,17 @@ def synthesize_stereo(
         an explicit foreground mask, foreground borrows only from foreground)
       - edge-adaptive Gaussian (interior full smooth, silhouettes keep their
         depth so the contour stays crisp)
-      - screen plane from the FINAL depth (auto: subject median; explicit
-        value kept), then the whole scene recedes by DEPTH_PUSH_BACK
+      - range expansion around the screen plane (auto: subject median;
+        explicit value kept): the mid-distance is protected at slope 1 while
+        far distances recede harder, then the scene recedes by DEPTH_PUSH_BACK
       - per-pixel shift = eye * 0.5 * strength * (d - convergence), solved
         occlusion-aware (nearest-depth crossing wins)
 
     Args:
         image: (3, H, W) float in [0, 1].
         depth: (H, W) metric depth, meters. inf/NaN (sky) clamped to max_depth_m.
-        strength: max total disparity as a fraction of width. 0.007 weak /
-            0.010 mid / 0.018 strong (reference presets).
+        strength: max total disparity as a fraction of the shorter image
+            dimension. 0.004 weak / 0.006 mid / 0.009 strong (reference presets).
         convergence: depth (0=far, 1=near) that sits exactly on the screen
             plane; nearer pops out, farther recedes. None = auto (median of the
             final normalized depth over the foreground region).
@@ -507,6 +537,7 @@ def synthesize_stereo(
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
 
     d = _percentile_depth(z, depth_curve)
+    d = _overall_stretch(d)
     preset = subject_enhance_preset(subject_enhance)[1]
     if preset is not None:
         d = _local_subject_stretch(d, fg=fg,
@@ -525,11 +556,28 @@ def synthesize_stereo(
     edge_map = _edge_suppress(d)
 
     # Screen plane comes from the depth actually used for the warp (post
-    # enhancement and smoothing), not from the raw percentile depth; the
-    # explicit DEPTH_PUSH_BACK then recedes the whole scene relative to it.
+    # enhancement and smoothing), not from the raw percentile depth. The
+    # range is then expanded around the screen plane: the mid-distance (the
+    # band around the plane) is protected, while far distances recede harder.
     if convergence is None:
         convergence = _subject_median(d, fg)
-    d = d - DEPTH_PUSH_BACK
+    x = d - convergence                                 # positive = near side
+    near = torch.clamp(x, min=0.0)                      # pop-out side
+    mid = torch.clamp(x, max=0.0)                       # protected mid-distance (slope 1)
+    far_over = torch.clamp(-x - DEPTH_EXPAND_BAND, min=0.0)
+    t = (far_over / DEPTH_EXPAND_BLEND).clamp(0.0, 1.0)
+    far_extra = far_over * (DEPTH_EXPAND_FAR - 1.0) * t
+    meta_final_depth = convergence + near * DEPTH_EXPAND_NEAR + mid - far_extra
+    # Re-center the expanded range so the subject sits on the screen plane:
+    # range expansion can push global stats far below the plane (e.g. heavy
+    # far background), which would bias every warp shift in one direction.
+    subj_mask = fg.bool() if fg is not None else (d > 0.5)
+    if subj_mask.sum().item() >= 100:
+        _center_bias = float(meta_final_depth[subj_mask].mean()) - convergence
+    else:
+        _center_bias = float(meta_final_depth.mean()) - convergence
+    meta_final_depth = meta_final_depth - _center_bias
+    d = meta_final_depth - DEPTH_PUSH_BACK
     edgeW = _edge_fade(image.shape[-1], device)
 
     left, right, masks = _warp_eyes(image, d, strength, convergence, edgeW, edge_map=edge_map)
@@ -554,6 +602,7 @@ def synthesize_stereo(
         "right_valid": masks["right_valid"],
         "right_depth": masks["right_depth"],
         "disocclusion": hole,
+        "final_depth": meta_final_depth,
         "consistency": {
             "mean": consistency_mean,
             "bad_pct": consistency_bad_pct,

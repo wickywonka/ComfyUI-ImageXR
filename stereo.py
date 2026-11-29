@@ -4,10 +4,10 @@ import torch
 import torch.nn.functional as F
 
 try:
-    from .depth_refine import apply_normal_edge
+    from .depth_refine import apply_normal_edge, relief_from_normal
 except ImportError:
     # 直接 import stereo 时（无父包），使用顶层模块。
-    from depth_refine import apply_normal_edge
+    from depth_refine import apply_normal_edge, relief_from_normal
 
 MIN_DEPTH_M = 0.02
 
@@ -40,6 +40,12 @@ CONSISTENCY_BAD_THRESHOLD = 0.3
 # 取值大于正常远端范围，正常远端近似线性（保留书架等远端层次），
 # 只对极远端渐进饱和；正分支（近端 pop-out）不受影响。隐藏常量。
 FAR_DISPARITY_LIMIT = 2.0
+
+# 法线起伏重建：注入到归一化深度的高频起伏幅度（占主体深度范围的比例）。
+# 仅 MoGe 法线 + 主体 mask 同时存在时生效。隐藏常量。
+NORMAL_RELIEF_GAIN = 0.08
+# 起伏符号：MoGe 法线轴向约定若使凸起变凹陷，翻转为 -1。
+NORMAL_RELIEF_SIGN = 1.0
 
 
 
@@ -458,6 +464,10 @@ def synthesize_stereo(
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
 
     d = _percentile_depth(z, fg)
+    if normal is not None and fg is not None:
+        relief = relief_from_normal(normal, fg)
+        if relief is not None:
+            d = d + NORMAL_RELIEF_SIGN * NORMAL_RELIEF_GAIN * relief * fg.float()
     if depth_processing:
         d = _asym_bilateral(d, image, fg=fg)
         edge_map0 = _edge_suppress(d)

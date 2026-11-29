@@ -6,7 +6,10 @@ Separates the "is the normal available?" decision from stereo.py's hot path.
 
 from __future__ import annotations
 
+import math
+
 import torch
+import torch.nn.functional as F
 
 
 def _smoothstep(x: torch.Tensor, e0: float, e1: float) -> torch.Tensor:
@@ -49,3 +52,58 @@ def apply_normal_edge(edge_map: torch.Tensor, normal: torch.Tensor | None) -> to
         return edge_map
     ne = _smoothstep(g / max(float(p90), 1e-6), 0.35, 0.85)
     return torch.maximum(edge_map, ne).clamp(0.0, 1.0)
+
+
+def _gauss_blur(x: torch.Tensor, sigma: float) -> torch.Tensor:
+    r = max(1, int(3 * sigma))
+    ax = torch.arange(-r, r + 1, device=x.device, dtype=torch.float32)
+    k = torch.exp(-(ax * ax) / (2 * sigma * sigma))
+    k = k / k.sum()
+    pad = F.pad(x.view(1, 1, *x.shape), (r, r, r, r), mode="replicate")
+    tmp = F.conv2d(pad, k.view(1, 1, 1, -1))
+    return F.conv2d(tmp, k.view(1, 1, -1, 1))[0, 0]
+
+
+def _poisson_integrate(p: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+    """Frankot-Chellappa: solve ∇²z = ∂p/∂x + ∂q/∂y in the frequency domain.
+    Returns relative depth with the constant (DC) drift removed."""
+    h, w = p.shape
+    div = (p - torch.roll(p, 1, dims=1)) + (q - torch.roll(q, 1, dims=0))
+    wy = 2 * math.pi * torch.fft.fftfreq(h, device=p.device)
+    wx = 2 * math.pi * torch.fft.fftfreq(w, device=p.device)
+    denom = 2 * torch.cos(wy).view(-1, 1) + 2 * torch.cos(wx).view(1, -1) - 4
+    denom[0, 0] = 1.0
+    z = torch.fft.ifft2(torch.fft.fft2(div) / denom).real
+    return z - z.mean()
+
+
+def relief_from_normal(normal: torch.Tensor | None, mask: torch.Tensor | None = None,
+                       nz_min: float = 0.2, hp_sigma: float = 4.0) -> torch.Tensor | None:
+    """High-frequency surface relief reconstructed from per-pixel unit normals.
+
+    The normal gives the depth gradient (p=-nx/nz, q=-ny/nz); Poisson integration
+    recovers relative relief, then a high-pass keeps only surface curvature so it
+    can be added to the model's base depth without introducing integration drift.
+    Grazing pixels (|nz| < nz_min) are excluded. The result is normalized to unit
+    std within the mask and zero outside it. None when normal is None.
+    """
+    if normal is None:
+        return None
+    n = torch.nan_to_num(normal)
+    nz_raw = n[..., 2]
+    nz_abs = nz_raw.abs().clamp(min=nz_min)
+    nz = torch.where(nz_raw >= 0, nz_abs, -nz_abs)
+    p = -n[..., 0] / nz
+    q = -n[..., 1] / nz
+    valid = nz_raw.abs() >= nz_min
+    if mask is not None:
+        valid = valid & mask.bool()
+    p = torch.where(valid, p, torch.zeros_like(p))
+    q = torch.where(valid, q, torch.zeros_like(q))
+    relief = _poisson_integrate(p, q)
+    detail = relief - _gauss_blur(relief, hp_sigma)
+    if mask is not None:
+        detail = detail * mask.float()
+    vals = detail[mask.bool()] if mask is not None else detail.reshape(-1)
+    scale = vals.std().clamp(min=1e-6) if vals.numel() > 0 else torch.ones((), device=detail.device)
+    return detail / scale

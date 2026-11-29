@@ -268,5 +268,51 @@ class SubjectBandTest(unittest.TestCase):
         self.assertTrue(torch.allclose(d, torch.full_like(d, 0.5)))
 
 
+class ReliefTest(unittest.TestCase):
+    def test_bump_direction(self):
+        # A known gaussian bump: its analytic normals must integrate back to a
+        # relief whose high-pass correlates with the bump (sign convention sane).
+        h = w = 64
+        yy, xx = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
+        z = torch.exp(-(((xx - 32) ** 2 + (yy - 32) ** 2).float()) / (2 * 8.0 ** 2))
+        zx = torch.zeros_like(z); zx[:, 1:-1] = (z[:, 2:] - z[:, :-2]) / 2
+        zy = torch.zeros_like(z); zy[1:-1, :] = (z[2:, :] - z[:-2, :]) / 2
+        n = torch.stack([-zx, -zy, torch.ones_like(z)], dim=-1)
+        n = n / n.norm(dim=-1, keepdim=True)
+        mask = torch.ones(h, w, dtype=torch.bool)
+        D = depth_refine.relief_from_normal(n, mask)
+        self.assertGreater(float(D[32, 32]), 0.0)
+        hp = z - depth_refine._gauss_blur(z, 4.0)
+        a, b = D.flatten(), hp.flatten()
+        corr = ((a - a.mean()) * (b - b.mean())).mean() / (a.std() * b.std())
+        self.assertGreater(float(corr), 0.6)
+
+    def test_nz_guard_no_nan(self):
+        n = torch.zeros(32, 32, 3); n[..., 2] = 1.0
+        n[10, 10, 2] = 0.0; n[10, 10, 0] = 1.0   # grazing pixel
+        D = depth_refine.relief_from_normal(n, torch.ones(32, 32, dtype=torch.bool))
+        self.assertTrue(torch.isfinite(D).all())
+
+    def test_mask_zeroing(self):
+        n = torch.zeros(32, 32, 3); n[..., 2] = 1.0; n[..., 0] = 0.1
+        n = n / n.norm(dim=-1, keepdim=True)
+        mask = torch.zeros(32, 32, dtype=torch.bool); mask[8:24, 8:24] = True
+        D = depth_refine.relief_from_normal(n, mask)
+        self.assertEqual(float(D[~mask].abs().max()), 0.0)
+
+    def test_none_normal(self):
+        self.assertIsNone(depth_refine.relief_from_normal(None))
+
+    def test_synthesize_with_relief_runs(self):
+        image = torch.rand(3, 64, 64)
+        z = torch.linspace(1.0, 20.0, 64).view(1, 64).expand(64, 64).contiguous()
+        fg = torch.zeros(64, 64, dtype=torch.bool); fg[20:44, 20:44] = True
+        normal = torch.zeros(64, 64, 3); normal[..., 2] = 1.0
+        left, right, meta = stereo.synthesize_stereo(
+            image, z, strength=0.006, fg=fg, normal=normal)
+        self.assertTrue(torch.isfinite(left).all())
+        self.assertTrue(torch.isfinite(meta["final_depth"]).all())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

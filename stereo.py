@@ -23,8 +23,8 @@ DEPTH_PUSH_BACK = 0.05
 DEPTH_EXPAND_BAND = 0.20
 # 平滑带宽：带边缘处的斜率从 1 到 FAR 用平滑阶梯过渡，避免可见断层。
 DEPTH_EXPAND_BLEND = 0.10
-# 近距离 pop-out 斜率：d > conv 时实际斜率为该值。
-DEPTH_EXPAND_NEAR = 2.5
+# 近距离 pop-out 斜率：d > conv 时实际斜率为该值。合并了原整体拉伸的近端增益。
+DEPTH_EXPAND_NEAR = 3.0
 # 远距离扩充因子：超出保护带后的斜率。
 DEPTH_EXPAND_FAR = 2.0
 
@@ -71,17 +71,6 @@ def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
         return torch.full_like(z, 0.5)
     d = (src - lo) / (hi - lo)        # larger src = nearer
     return d.clamp_(0.0, 1.0)
-
-
-# 整体范围拉伸：全图 normalized d∈[0,1] 的斜率随近端增大（远端 0.5x → 近端 1.5x）。
-# 隐藏常量，不暴露为节点输入。越近的深度差越被加宽。
-OVERALL_STRETCH_GAIN = 2.0
-
-def _overall_stretch(d: torch.Tensor) -> torch.Tensor:
-    """近端越大的斜率：out = (d + G * d^2 / 2) / (1 + G / 2)，
-    d=0→0、d=1→1，斜率在 d=0 处为 1/(1+G/2)、d=1 处为 (1+G)/(1+G/2)（G 为模块常量 OVERALL_STRETCH_GAIN）。"""
-    g = OVERALL_STRETCH_GAIN
-    return (d + g * d * d * 0.5) / (1.0 + g * 0.5)
 
 
 def auto_max_depth_m(depth: torch.Tensor) -> float:
@@ -390,14 +379,14 @@ def synthesize_stereo(
 
     Normalized-disparity model:
       - depth -> robust percentile [0,1] (1=near, 0=far)
-      - overall range stretch (nearer regions get larger slope, whole image)
       - asymmetric RGB-guided bilateral refine (background-only smoothing; with
         an explicit foreground mask, foreground borrows only from foreground)
       - edge-adaptive Gaussian (interior full smooth, silhouettes keep their
         depth so the contour stays crisp)
       - range expansion around the screen plane (auto: subject median;
-        explicit value kept): the mid-distance is protected at slope 1 while
-        far distances recede harder, then the scene recedes by DEPTH_PUSH_BACK
+        explicit value kept): near distances pop out harder, the mid-distance
+        is protected at slope 1 while far distances recede harder, then the
+        scene recedes by DEPTH_PUSH_BACK
       - per-pixel shift = eye * 0.5 * strength * (d - convergence), solved
         occlusion-aware (nearest-depth crossing wins)
 
@@ -415,8 +404,8 @@ def synthesize_stereo(
             for bilateral foreground protection and the auto screen-plane estimation.
             None = whole image.
         normal: (H, W, 3) unit normal from MoGe (optional, ignored by other backends) — when provided,
-            its energy is fused into the warp edge suppression to sharpen silhouette transitions.
-        depth_processing: when False, skips the overall stretch / RGB-guided bilateral /
+            its direction discontinuity is fused into the warp edge suppression to sharpen silhouette transitions.
+        depth_processing: when False, skips the RGB-guided bilateral /
             edge-adaptive-blur preparation chain (percentile normalization and
             normal fusion still apply). The normal fusion at the warp stage always applies.
         range_expand: when False, skips the range-expansion + center-bias / push-back preparation
@@ -436,7 +425,6 @@ def synthesize_stereo(
 
     d = _percentile_depth(z)
     if depth_processing:
-        d = _overall_stretch(d)
         d = _asym_bilateral(d, image, fg=fg)
         edge_map0 = _edge_suppress(d)
         d = _adaptive_blur(d, edge_map0)

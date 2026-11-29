@@ -375,7 +375,7 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                 io.Combo.Input(
                     "depth_processing", options=["on", "off"], default="off",
                     display_name="Depth Processing",
-                    tooltip="Enable/disable the stretch + bilateral + edge-adaptive-blur preparation chain "
+                    tooltip="Enable/disable the bilateral + edge-adaptive-blur preparation chain "
                             "(default off: percentile normalization plus normal fusion).",
                 ),
                 io.Combo.Input(
@@ -406,7 +406,7 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                     "depth_preview",
                     display_name="Final Depth Preview",
                     tooltip="Color preview of the final processed depth (post normalization, "
-                            "stretch and smoothing, what the warp actually uses): "
+                            "range expansion and smoothing, what the warp actually uses): "
                             "hot = near, cool = far, black = invalid.",
                 ),
             ],
@@ -473,7 +473,7 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                 io.Combo.Input(
                     "depth_processing", options=["on", "off"], default="off",
                     display_name="Depth Processing",
-                    tooltip="Enable/disable the stretch + bilateral + edge-adaptive-blur preparation chain "
+                    tooltip="Enable/disable the bilateral + edge-adaptive-blur preparation chain "
                             "(default off: percentile normalization plus normal fusion).",
                 ),
                 io.Combo.Input(

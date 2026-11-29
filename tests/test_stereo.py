@@ -159,5 +159,29 @@ class EdgeSuppressTest(unittest.TestCase):
         self.assertFalse(torch.equal(left, right))
 
 
+class MergeStretchTest(unittest.TestCase):
+    def test_overall_stretch_removed(self):
+        self.assertFalse(hasattr(stereo, "_overall_stretch"))
+        self.assertEqual(stereo.DEPTH_EXPAND_NEAR, 3.0)
+
+    def _depth(self):
+        h = w = 64
+        z = torch.linspace(1.0, 20.0, w).view(1, w).expand(h, w).contiguous()
+        z[20:44, 20:44] = 1.5          # a near subject blob
+        return z
+
+    def test_chain_smoke(self):
+        image = torch.rand(3, 64, 64)
+        z = self._depth()
+        for processing in (True, False):
+            left, right, meta = stereo.synthesize_stereo(
+                image, z, strength=0.006, depth_processing=processing, range_expand=True)
+            self.assertEqual(tuple(left.shape), (3, 64, 64))
+            self.assertTrue(torch.isfinite(left).all())
+            self.assertTrue(torch.isfinite(right).all())
+            for k in ("convergence", "final_depth", "consistency", "disocclusion"):
+                self.assertIn(k, meta)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -111,6 +111,14 @@ def _processed_depth_preview(depth: torch.Tensor, invalid: torch.Tensor) -> torc
     return rgb.permute(2, 0, 1).contiguous()
 
 
+def _normal_preview(normal: torch.Tensor | None, h: int, w: int) -> torch.Tensor:
+    """Normal map preview (3, H, W) in [0, 1]: RGB = n*0.5+0.5, front-facing = blue.
+    Black when the backend provides no normals."""
+    if normal is None:
+        return torch.zeros(3, h, w)
+    return (normal.permute(2, 0, 1) * 0.5 + 0.5).clamp(0.0, 1.0)
+
+
 def _save_png(t: torch.Tensor, path: str) -> str:
     arr = (t.permute(1, 2, 0).cpu().numpy() * 255.0)
     arr = np.round(np.clip(arr, 0, 255)).astype(np.uint8)
@@ -312,6 +320,12 @@ class ImageXR_MonoToDepth(io.ComfyNode):
                             "backends). Connect it to ImageXR Depth To Stereo's depth_normal input to "
                             "use it when present.",
                 ),
+                io.Image.Output(
+                    "normal_preview",
+                    display_name="Normal Preview",
+                    tooltip="Normal map preview (RGB = normal*0.5+0.5): front-facing = blue. "
+                            "Black when the backend has no normals.",
+                ),
             ],
         )
 
@@ -334,8 +348,9 @@ class ImageXR_MonoToDepth(io.ComfyNode):
         status = f"{model} · {w}x{h} · {focal_txt}"
         if normal is not None:
             status += " · normal"
+        normal_img = _normal_preview(normal, h, w)
         return io.NodeOutput(
-            depth, _img(depth_img), normal,
+            depth, _img(depth_img), normal, _img(normal_img),
             ui=ui.PreviewText(status),
         )
 

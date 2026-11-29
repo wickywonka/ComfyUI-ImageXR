@@ -111,5 +111,36 @@ class PXDepthContractTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(d).all())
 
 
+class WarpReachTest(unittest.TestCase):
+    def _case(self):
+        torch.manual_seed(4)
+        h, w = 48, 64
+        d = torch.rand(h, w)
+        d[:8] += 3.0          # a few rows with much larger disparity than the rest
+        image = torch.rand(3, h, w)
+        edgeW = stereo._edge_fade(w, d.device)
+        return image, d, edgeW
+
+    def _assert_same(self, a, b):
+        for k in ("left_valid", "left_depth", "right_valid", "right_depth"):
+            self.assertTrue(torch.equal(a[2][k], b[2][k]), k)
+        # Source positions are mathematically identical; root_t = (idx + f) - reach
+        # rounds differently at ~1e-6 when reach changes, far below 8-bit quantisation.
+        self.assertTrue(torch.allclose(a[0], b[0], atol=1e-5, rtol=0))
+        self.assertTrue(torch.allclose(a[1], b[1], atol=1e-5, rtol=0))
+
+    def test_per_row_equals_global(self):
+        image, d, edgeW = self._case()
+        glob = stereo._warp_eyes(image, d, 0.02, 0.5, edgeW, chunk_rows=d.shape[0])
+        per_row = stereo._warp_eyes(image, d, 0.02, 0.5, edgeW, chunk_rows=1)
+        self._assert_same(per_row, glob)
+
+    def test_partial_blocks_equal_global(self):
+        image, d, edgeW = self._case()
+        glob = stereo._warp_eyes(image, d, 0.02, 0.5, edgeW, chunk_rows=d.shape[0])
+        part = stereo._warp_eyes(image, d, 0.02, 0.5, edgeW, chunk_rows=7)
+        self._assert_same(part, glob)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

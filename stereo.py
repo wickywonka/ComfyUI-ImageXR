@@ -324,14 +324,8 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     span = min(h, w)
     a = 0.5 * strength * span * (d - conv) * edgeW.view(1, w)   # (H, W)
     a = a * (1.0 - 0.95 * edge_map)
-    reach = int(a.abs().max().item()) + 2
-    T = 2 * reach + 1
 
     u = torch.arange(w, device=device)
-    ti = torch.arange(-reach, reach + 1, device=device)      # long (indexing)
-    t = ti.float()                                           # float (e math)
-    # integer source columns for the scan: (W, T)
-    xs = (u.view(-1, 1) + ti.view(1, -1)).clamp(0, w - 1)    # (W, T)
     a_flat = a.reshape(-1)
     d_flat = d.reshape(-1)
 
@@ -346,6 +340,15 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     for r0 in range(0, h, chunk_rows):
         r1 = min(r0 + chunk_rows, h)
         hb = r1 - r0
+        # Per-block scan width: a crossing satisfies |t| <= max|a| in the block,
+        # so the block's own max offset covers every crossing. Same result as a
+        # global reach (up to ~1e-6 float rounding), without paying the worst
+        # row's width everywhere.
+        reach = int(a[r0:r1].abs().max().item()) + 2
+        T = 2 * reach + 1
+        ti = torch.arange(-reach, reach + 1, device=device)   # long (indexing)
+        t = ti.float()                                        # float (e math)
+        xs = (u.view(-1, 1) + ti.view(1, -1)).clamp(0, w - 1)  # (W, T)
         gi = rows[r0:r1].view(hb, 1, 1) * w + xs.view(1, w, T)  # (hb, W, T)
         off_src = a_flat[gi]                                  # (hb, W, T)
         d_src = d_flat[gi]                                    # (hb, W, T)

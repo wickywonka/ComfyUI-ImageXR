@@ -44,7 +44,9 @@ class PXDepthEstimator(DepthEstimator):
     on the long sides to the largest patch-multiple size, run, and the depth
     is restored to the source resolution. Pixels the model marks as invalid
     (low finite probability) are set to ``inf`` so the pipeline treats them as
-    far, like sky.
+    far, like sky. The log-depth is exponentiated to a positive pseudo-metric:
+    the pipeline's ``-log`` plus affine-invariant percentile stretch then cancel
+    the transform exactly, keeping the true log-depth spacing.
     """
 
     def __init__(self, model_file: str):
@@ -99,6 +101,9 @@ class PXDepthEstimator(DepthEstimator):
             depth = F.interpolate(
                 depth[None, None], size=(h_in, w_in), mode="bilinear", align_corners=False
             )[0, 0]
+        # 输出已是 log1p 仿射不变深度；exp 还原为正数伪米制，避免管线二次取
+        # 对数扭曲间距，并保证非正值不会变成 NaN。clamp 防 exp 溢出。
+        depth = torch.exp(depth.clamp(-30.0, 30.0))
         depth = depth.masked_fill(mask < 0.5, float("inf")).cpu()
 
         return DepthResult(

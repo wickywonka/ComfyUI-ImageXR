@@ -88,5 +88,28 @@ class NormalEdgeTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(out).all())
 
 
+class PXDepthContractTest(unittest.TestCase):
+    """The adapter itself needs the pxdepth runtime; these guard the math
+    contract its exp-restore relies on, against the real percentile path."""
+
+    def test_affine_log_spacing_preserved(self):
+        torch.manual_seed(3)
+        z = torch.rand(200, 200) * 50.0 + 0.1
+        log_affine = 2.0 * torch.log1p(z) + 0.7      # affine-invariant log depth
+        pseudo = torch.exp(log_affine.clamp(-30.0, 30.0))  # adapter restore
+        got = stereo._percentile_depth(pseudo.clamp(min=stereo.MIN_DEPTH_M))
+        # Reference: direct percentile stretch of the true log depth.
+        ref_src = -torch.log1p(z)
+        lo, hi = torch.quantile(ref_src.flatten(), torch.tensor([0.01, 0.98]))
+        want = ((ref_src - lo) / (hi - lo)).clamp(0.0, 1.0)
+        self.assertTrue(torch.allclose(got, want, atol=1e-3))
+
+    def test_negative_log_no_nan(self):
+        log_affine = torch.linspace(-5.0, 5.0, 10000).reshape(100, 100)
+        pseudo = torch.exp(log_affine.clamp(-30.0, 30.0))
+        d = stereo._percentile_depth(pseudo.clamp(min=stereo.MIN_DEPTH_M))
+        self.assertTrue(torch.isfinite(d).all())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -118,11 +118,14 @@ export async function enterImageXR({ left, right, distance = 1.0, passthrough = 
 
   // 透视（immersive-ar）要求 canvas 透明且可见（display:none 会让 Quest 浏览器
   // 不合成 passthrough 层）。XR 期间头显显示的是 XR 层而非页面，透明 canvas 无副作用。
-  const canvas = document.createElement("canvas");
-  canvas.style.cssText = "position:fixed;inset:0;background:transparent;pointer-events:none;";
-  document.body.appendChild(canvas);
+  let renderer = null;
+  let canvas = null;
+  try {
+    canvas = document.createElement("canvas");
+    canvas.style.cssText = "position:fixed;inset:0;background:transparent;pointer-events:none;";
+    document.body.appendChild(canvas);
+    renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
 
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
   // 透视模式必须清透明，否则挡住 passthrough 环境。
   renderer.setClearColor(0x000000, passthrough ? 0 : 1);
   renderer.xr.enabled = true;
@@ -645,6 +648,11 @@ export async function enterImageXR({ left, right, distance = 1.0, passthrough = 
   });
 
   return { close: () => session.end().catch(() => {}) };
+  } catch (err) {
+    if (renderer) renderer.dispose();
+    if (canvas) canvas.remove();
+    throw err;
+  }
 }
 
 export function isImageXRActive() {

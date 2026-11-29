@@ -69,20 +69,7 @@ def _smoothstep(x: torch.Tensor, e0: float, e1: float) -> torch.Tensor:
     return t * t * (3.0 - 2.0 * t)
 
 
-def _depth_curve(z: torch.Tensor, curve: str) -> torch.Tensor:
-    """Map metric depth to a source field with a chosen curve.
-
-    "log" (default) and "inverse" (1/z) both make larger = nearer; "linear" (raw depth) keeps larger = farther.
-    Inverse approximates true parallax; log spreads the near/far transition more evenly.
-    """
-    if curve == "inverse":
-        return 1.0 / z
-    if curve == "log":
-        return -torch.log(z)
-    return z
-
-
-def _percentile_depth(z: torch.Tensor, curve: str = "log") -> torch.Tensor:
+def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
     """Normalize (clamped) metric depth to [0,1], 1=near 0=far, robust to sky.
 
     1%-98% percentile stretch over the whole image: flat scenes collapse to ~0.5
@@ -90,15 +77,12 @@ def _percentile_depth(z: torch.Tensor, curve: str = "log") -> torch.Tensor:
     global so the background keeps its own depth gradient; the subject's
     interior is strengthened by _local_subject_stretch instead.
     """
-    src = _depth_curve(z, curve)
+    src = -torch.log(z)
     flat = src.flatten()
     lo, hi = torch.quantile(flat, torch.tensor([0.01, 0.98], device=z.device))
     if hi - lo < 1e-4:
         return torch.full_like(z, 0.5)
-    if curve == "linear":
-        d = (hi - src) / (hi - lo)        # larger src = farther
-    else:
-        d = (src - lo) / (hi - lo)        # larger src = nearer
+    d = (src - lo) / (hi - lo)        # larger src = nearer
     return d.clamp_(0.0, 1.0)
 
 
@@ -219,15 +203,14 @@ def _subject_median(d: torch.Tensor, fg: torch.Tensor | None = None) -> float:
     return min(float(torch.quantile(d[subj], 0.50)), 0.95)
 
 
-def auto_convergence(depth: torch.Tensor, max_depth_m: float, fg: torch.Tensor | None = None,
-                     depth_curve: str = "log") -> float:
+def auto_convergence(depth: torch.Tensor, max_depth_m: float, fg: torch.Tensor | None = None) -> float:
     """Screen-plane depth (0=far, 1=near) derived from raw metric depth: the
     median normalized depth of the foreground region. Kept for callers/tests
     that need a convergence value from the un-enhanced depth; the synthesis
     pipeline computes convergence on the final, post-enhancement depth."""
     z = torch.where(torch.isfinite(depth), depth, torch.full_like(depth, max_depth_m))
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
-    d = _percentile_depth(z, depth_curve)
+    d = _percentile_depth(z)
     return _subject_median(d, fg)
 
 
@@ -492,7 +475,6 @@ def synthesize_stereo(
     max_depth_m: float | None = None,
     fg: torch.Tensor | None = None,
     subject_enhance="low",
-    depth_curve="log",
     normal: torch.Tensor | None = None,
     depth_processing: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
@@ -531,8 +513,6 @@ def synthesize_stereo(
             and the auto screen-plane estimation. None = whole image.
         subject_enhance: "low" / "medium" / "high" / "off" (legacy boolean True
             maps to "low", False to "off"). "off" skips both steps.
-        depth_curve: "log" (default, -log z, more even near/far balance) / "inverse" (1/z,
-            closest to real parallax) / "linear" (raw metric depth). Applied at the percentile-normalization step.
         normal: (H, W, 3) unit normal from MoGe (optional, ignored by other backends) — when provided,
             its energy is fused into the warp edge suppression to sharpen silhouette transitions.
         depth_processing: when False, skips the stretch/normalize/enhance/bilateral/blur preparation
@@ -551,10 +531,10 @@ def synthesize_stereo(
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
 
     if depth_processing:
-        d, edge_map = prepare_depth(z, image, fg, subject_enhance, depth_curve)
+        d, edge_map = prepare_depth(z, image, fg, subject_enhance)
     else:
         # 绕过拉伸/归一化/增强/平滑/bilateral 整个步骤，只保留 percentile 归一化。
-        d = _percentile_depth(z, depth_curve)
+        d = _percentile_depth(z)
         edge_map = _edge_suppress(d)
     edge_map = apply_normal_edge(edge_map, normal)
 
@@ -599,7 +579,6 @@ def synthesize_stereo(
     meta = {
         "convergence": convergence,
         "max_depth_m": max_depth_m,
-        "depth_curve": depth_curve,
         "left_valid": masks["left_valid"],
         "left_depth": masks["left_depth"],
         "right_valid": masks["right_valid"],

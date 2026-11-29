@@ -27,8 +27,9 @@ class DepthResult:
 class DepthEstimator(ABC):
     """Generic monocular depth estimator.
 
-    New backends plug in by subclassing this and registering via
-    ``depth.register()``; nothing else in the package touches model code.
+    New backends plug in by subclassing this and wiring it into the backend
+    registry in ``depth/__init__.py``; nothing else in the package touches
+    model code.
     """
 
     @abstractmethod

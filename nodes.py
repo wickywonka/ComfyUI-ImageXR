@@ -178,15 +178,6 @@ def _estimate_depth_impl(rgb, model, pixels_mp):
     return depth, result.focallength_px, normal
 
 
-def _estimate_depth(rgb, model, pixels_mp):
-    """Estimate metric depth for one (3, H, W) CPU image.
-
-    Returns (depth (H, W) float32 CPU with inf for invalid pixels, focal_px | None).
-    """
-    depth, focal, _ = _estimate_depth_impl(rgb, model, pixels_mp)
-    return depth, focal
-
-
 def _status_extra(meta):
     """Compact consistency/hole note for the status line and the optional mask."""
     c = meta.get("consistency")
@@ -211,13 +202,12 @@ def _enhance_tier(subject_enhance):
     return subject_enhance_preset(subject_enhance)[0]
 
 
-def _synthesize_stereo(image, depth, mask, strength, subject_enhance, depth_curve="log", normal=None,
+def _synthesize_stereo(image, depth, mask, strength, subject_enhance, normal=None,
                      depth_processing=True):
     """Synthesize the side-by-side stereo pair from a metric depth map.
 
     image: (B, H, W, C) tensor (RGBA sources keep their alpha).
     depth: (H, W) float32 CPU tensor (inf for invalid pixels).
-    depth_curve: "log" (default) / "inverse" / "linear" for the normalization step.
     Returns (stereo (C, H, 2W) CPU tensor, meta dict with convergence/max_depth_m,
     the per-eye valid/disocclusion masks, consistency stats and the alpha_composite
     flag).
@@ -255,7 +245,7 @@ def _synthesize_stereo(image, depth, mask, strength, subject_enhance, depth_curv
         left, right, meta = synthesize_stereo(
             rgb.to(device), depth.to(device), strength, None, max_depth_m,
             fg=fg.to(device) if fg is not None else None,
-            subject_enhance=subject_enhance, depth_curve=depth_curve,
+            subject_enhance=subject_enhance,
             normal=normal.to(device) if normal is not None else None,
             depth_processing=depth_processing,
         )
@@ -263,7 +253,7 @@ def _synthesize_stereo(image, depth, mask, strength, subject_enhance, depth_curv
     else:
         left, right, meta = synthesize_stereo(
             rgb, depth, strength, None, max_depth_m, fg=fg,
-            subject_enhance=subject_enhance, depth_curve=depth_curve,
+            subject_enhance=subject_enhance,
             normal=normal,
             depth_processing=depth_processing,
         )
@@ -437,8 +427,8 @@ class ImageXR_DepthToStereo(io.ComfyNode):
         return [strength, _enhance_tier(subject_enhance), depth_processing]
 
     @classmethod
-    def execute(cls, image, depth, depth_normal=None, mask=None, strength=0.006, subject_enhance="off", depth_processing="off", depth_curve="log") -> io.NodeOutput:
-        stereo, meta = _synthesize_stereo(image, depth, mask, strength, subject_enhance, depth_curve,
+    def execute(cls, image, depth, depth_normal=None, mask=None, strength=0.006, subject_enhance="off", depth_processing="off") -> io.NodeOutput:
+        stereo, meta = _synthesize_stereo(image, depth, mask, strength, subject_enhance,
                                          normal=depth_normal,
                                          depth_processing=(depth_processing != "off"))
         status = f"strength {strength:.3f} · conv {meta['convergence']:.2f}(auto) · far {meta['max_depth_m']:.1f}m(auto)"
@@ -447,8 +437,6 @@ class ImageXR_DepthToStereo(io.ComfyNode):
             status += " · enhance:off"
         elif tier != "low":
             status += f" · enhance:{tier}"
-        if depth_curve != "log":
-            status += f" · curve:{depth_curve}"
         if meta["alpha_composite"]:
             status += " · alpha"
         mask_out = _disocclusion_mask(meta)
@@ -543,12 +531,12 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         return [*fingerprint_model_files(model), pixels_mp, _enhance_tier(subject_enhance), depth_processing]
 
     @classmethod
-    def execute(cls, image, model, strength, subject_enhance, pixels_mp, mask=None, depth_processing="off", depth_curve="log") -> io.NodeOutput:
+    def execute(cls, image, model, strength, subject_enhance, pixels_mp, mask=None, depth_processing="off") -> io.NodeOutput:
         batch = image[:1]
         h, w = batch.shape[1], batch.shape[2]
         rgb = batch[0][..., :3].permute(2, 0, 1).float()
         depth, focal, normal = _estimate_depth_impl(rgb, model, pixels_mp)
-        stereo, meta = _synthesize_stereo(batch, depth, mask, strength, subject_enhance, depth_curve,
+        stereo, meta = _synthesize_stereo(batch, depth, mask, strength, subject_enhance,
                                          normal=normal,
                                          depth_processing=(depth_processing != "off"))
         depth_img = _depth_preview(depth)
@@ -560,8 +548,6 @@ class ImageXR_MonoToStereo(io.ComfyNode):
             status += " · enhance:off"
         elif tier != "low":
             status += f" · enhance:{tier}"
-        if depth_curve != "log":
-            status += f" · curve:{depth_curve}"
         if meta["alpha_composite"]:
             status += " · alpha"
         return io.NodeOutput(

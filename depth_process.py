@@ -15,7 +15,6 @@ def prepare_depth(
     image: torch.Tensor,
     fg: torch.Tensor | None,
     subject_enhance: str,
-    depth_curve: str = "log",
 ):
     """归一化 + 整体拉伸 + 人体增强 + bilateral + 边缘平滑。
 
@@ -27,7 +26,7 @@ def prepare_depth(
         import stereo as _S
 
     preset = _S.subject_enhance_preset(subject_enhance)[1]
-    d = _S._percentile_depth(z, depth_curve)
+    d = _S._percentile_depth(z)
     d = _S._overall_stretch(d)
     if preset is not None:
         d = _S._local_subject_stretch(

@@ -99,11 +99,13 @@
       },
       "widgets_values": [
         0.006,
-        "low"
+        "off",
+        "on"
       ],
       "widgets_values_named": {
         "strength": 0.006,
-        "subject_enhance": "low"
+        "depth_processing": "off",
+        "range_expand": "on"
       }
     },
     {

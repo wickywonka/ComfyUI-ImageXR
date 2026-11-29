@@ -5,11 +5,9 @@ import torch.nn.functional as F
 
 try:
     from .depth_refine import apply_normal_edge
-    from .depth_process import prepare_depth
 except ImportError:
     # 直接 import stereo 时（无父包），使用顶层模块。
     from depth_refine import apply_normal_edge
-    from depth_process import prepare_depth
 
 MIN_DEPTH_M = 0.02
 
@@ -31,37 +29,6 @@ DEPTH_EXPAND_NEAR = 5.0
 DEPTH_EXPAND_FAR = 2.0
 
 
-# 主体增强档位：low 为当前（历史）参数。medium/high 按档位递增增益。
-SUBJECT_ENHANCE_PRESETS = {
-    "low":    {"stretch_out_lo": 0.35, "stretch_out_hi": 1.0, "stretch_gain": 1.40,
-               "bump_amp": 0.30, "bump_lo_ref": 0.35},
-    "medium": {"stretch_out_lo": 0.30, "stretch_out_hi": 1.0, "stretch_gain": 1.75,
-               "bump_amp": 0.40, "bump_lo_ref": 0.30},
-    "high":   {"stretch_out_lo": 0.25, "stretch_out_hi": 1.0, "stretch_gain": 2.00,
-               "bump_amp": 0.50, "bump_lo_ref": 0.28},
-}
-SUBJECT_ENHANCE_TIERS = ("low", "medium", "high", "off")
-
-
-def subject_enhance_preset(value):
-    """Normalize a subject-enhancement setting to (tier, preset-dict).
-
-    Accepts "low"/"medium"/"high"/"off" and the legacy boolean (True -> "low",
-    False -> "off"). Returns ("low"|"medium"|"high"|"off", preset-dict|None);
-    the preset is None when the tier is off. Unknown values fall back to "low"
-    so a hand-edited workflow still renders.
-    """
-    if isinstance(value, bool):
-        tier = "low" if value else "off"
-    else:
-        v = str(value).strip().lower()
-        if v in ("off", "false", "0", "no", "none"):
-            tier = "off"
-        elif v in SUBJECT_ENHANCE_PRESETS:
-            tier = v
-        else:
-            tier = "low"
-    return tier, (SUBJECT_ENHANCE_PRESETS[tier] if tier != "off" else None)
 
 
 def _smoothstep(x: torch.Tensor, e0: float, e1: float) -> torch.Tensor:
@@ -74,8 +41,7 @@ def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
 
     1%-98% percentile stretch over the whole image: flat scenes collapse to ~0.5
     (no parallax), outliers/sky don't compress the subject. Statistics stay
-    global so the background keeps its own depth gradient; the subject's
-    interior is strengthened by _local_subject_stretch instead.
+    global so the background keeps its own depth gradient.
     """
     src = -torch.log(z)
     flat = src.flatten()
@@ -95,88 +61,6 @@ def _overall_stretch(d: torch.Tensor) -> torch.Tensor:
     d=0→0、d=1→1，斜率在 d=0 处为 1/(1+G/2)、d=1 处为 (1+G)/(1+G/2)（G 为模块常量 OVERALL_STRETCH_GAIN）。"""
     g = OVERALL_STRETCH_GAIN
     return (d + g * d * d * 0.5) / (1.0 + g * 0.5)
-
-
-def _local_subject_stretch(d: torch.Tensor, fg: torch.Tensor | None = None, low_thresh: float = 0.5,
-                         out_lo: float = 0.35, out_hi: float = 1.0,
-                         gain: float = 1.40) -> torch.Tensor:
-    """主体局部拉伸：近区域（normalized d > low_thresh）的深度梯度铺满
-    [out_lo, out_hi]，并叠加以中位数为中心的增益曲线
-    t' = 0.5 + (t - 0.5) * gain，放大主体内部差距；背景保持原值。
-
-    frontal 人像主体的原始 normalized 差距很小（全景 percentile 会把整个
-    人体压进 ~0.1 个量级），内部平移不足 2px，人脸看起来仍是平板。这里先把
-    主体自己的 5%-95% 范围摊开到较宽的 [out_lo, out_hi]，再用增益曲线加强
-    中部斜率。必须在 bilateral 平滑之前调用，让边缘过渡顺滑自然。
-    """
-    mask = fg.bool() if fg is not None else (d > low_thresh)
-    if mask.sum().item() < 100:
-        return d
-    lo, hi = torch.quantile(d[mask], torch.tensor([0.05, 0.95], device=d.device))
-    if hi - lo < 1e-4:
-        return d
-    t_base = ((d[mask] - lo) / (hi - lo)).clamp(0.0, 1.0)
-    # Cap how many subject pixels lose their gradient to the hard [0,1] clip:
-    # when the gain curve pushes more than ~35% of the subject past the bounds
-    # (extreme gain on a compact subject), back the gain off until the tail
-    # stays inside the envelope. Rare in practice; no effect for low/medium.
-    gain_eff = gain
-    t = 0.5 + (t_base - 0.5) * gain_eff
-    for _ in range(4):
-        clip_frac = ((t < 0.0) | (t > 1.0)).float().mean().item()
-        if clip_frac <= 0.35 or gain_eff <= 0.5:
-            break
-        gain_eff *= 0.75
-        t = 0.5 + (t_base - 0.5) * gain_eff
-    t = t.clamp(0.0, 1.0)
-    out = d.clone()
-    # 主体内部完全展开拉伸，再以较软的过渡带融入背景，避免硬切断产生一环环断层。
-    out[mask] = out_lo + (out_hi - out_lo) * t
-    edge = _smoothstep(d, low_thresh - 0.02, low_thresh + 0.02)
-    return d * (1.0 - edge) + out * edge
-
-
-def _frontal_bump(d: torch.Tensor, fg: torch.Tensor | None = None, low_thresh: float = 0.5,
-                  amp: float = 0.30, sigma_frac: float = 0.42,
-                  lo_ref: float = 0.35) -> torch.Tensor:
-    """frontal 人像凸起先验：在主体区域按椭圆高斯分布叠加一个向近端的 bump，
-    放大面部/胸口这一带的深度差。bump 叠在内部扩展值上（d - lo_ref），让内部
-    下限不变、中部幅度增强，而不是整体平移。
-
-    横向中心取 depth 加权 mean x——当主体偏离画面中央时跟上主体近部，而不是
-    固定 bbox 中间；纵向保持固定的 [0.32h] 面胸带，不随主体重心漂到肚子附近。
-
-    属于 frontal 人像专用的几何先验——正面人像的原始 depth 梯度近似平坦，
-    只靠数据拉伸难以让人脸读出 3D。必须在 bilateral 平滑之前调用。
-    """
-    mask = fg.bool() if fg is not None else (d > low_thresh)
-    if mask.sum().item() < 100:
-        return d
-    ys, xs = torch.nonzero(mask, as_tuple=True)
-    y0, y1 = ys.min(), ys.max()
-    x0, x1 = xs.min(), xs.max()
-    h = y1 - y0 + 1
-    w = x1 - x0 + 1
-    # Frontal bump is a portrait-subject prior (face/chest relief). A subject
-    # much wider than tall (landscape, vehicle, scene) would get a misplaced
-    # bump; skip it there rather than invent relief that is not there.
-    if w > h * 1.1:
-        return d
-    cy = float(y0 + 0.32 * h)
-    ws = d[mask].detach()
-    sum_w = ws.sum()
-    if sum_w > 0:
-        cx = float((ws * xs).sum() / sum_w)
-    else:
-        cx = (x0 + x1) * 0.5
-    sy = sigma_frac * h
-    sx = sigma_frac * w
-    yy = torch.arange(d.shape[0], device=d.device, dtype=torch.float32).view(-1, 1)
-    xx = torch.arange(d.shape[1], device=d.device, dtype=torch.float32).view(1, -1)
-    bump = amp * torch.exp(-((xx - cx) ** 2 / (2 * sx ** 2) + (yy - cy) ** 2 / (2 * sy ** 2)))
-    out = d.clone()
-    out[mask] = d[mask] + (d[mask] - lo_ref) * bump[mask]
-    return out.clamp(min=0.0)
 
 
 def auto_max_depth_m(depth: torch.Tensor) -> float:
@@ -474,20 +358,15 @@ def synthesize_stereo(
     convergence: float | None = None,
     max_depth_m: float | None = None,
     fg: torch.Tensor | None = None,
-    subject_enhance="low",
     normal: torch.Tensor | None = None,
     depth_processing: bool = True,
+    range_expand: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Warp one view into rectified left/right images from metric depth.
 
     Normalized-disparity model:
       - depth -> robust percentile [0,1] (1=near, 0=far)
       - overall range stretch (nearer regions get larger slope, whole image)
-      - subject-local stretch (interior gradient spreads over [lo, 1.0],
-        plus a gain curve amplifying mid-range slope)
-      - frontal-portrait elliptical bump (face/chest relief, skipped for
-        landscape subjects)
-      (the two subject-enhancement steps, skipped when subject_enhance is off)
       - asymmetric RGB-guided bilateral refine (background-only smoothing; with
         an explicit foreground mask, foreground borrows only from foreground)
       - edge-adaptive Gaussian (interior full smooth, silhouettes keep their
@@ -509,14 +388,15 @@ def synthesize_stereo(
         max_depth_m: clamp for sky/void depth. None = auto (99th percentile of
             finite depth, clamped to 5-500m).
         fg: optional foreground mask (H, W), bool/float; the subject region
-            for subject stretch, frontal bump, bilateral foreground protection
-            and the auto screen-plane estimation. None = whole image.
-        subject_enhance: "low" / "medium" / "high" / "off" (legacy boolean True
-            maps to "low", False to "off"). "off" skips both steps.
+            for bilateral foreground protection and the auto screen-plane estimation.
+            None = whole image.
         normal: (H, W, 3) unit normal from MoGe (optional, ignored by other backends) — when provided,
             its energy is fused into the warp edge suppression to sharpen silhouette transitions.
-        depth_processing: when False, skips the stretch/normalize/enhance/bilateral/blur preparation
-            (keeps only the percentile normalization). The normal fusion at the warp stage always applies.
+        depth_processing: when False, skips the overall stretch / RGB-guided bilateral /
+            edge-adaptive-blur preparation chain (percentile normalization and
+            normal fusion still apply). The normal fusion at the warp stage always applies.
+        range_expand: when False, skips the range-expansion + center-bias / push-back preparation
+            (the warp uses the percentile-normalized depth directly).
 
     Returns (left, right, meta) where meta carries the convergence,
     max_depth_m, per-eye valid masks and the left/right consistency stats.
@@ -530,11 +410,14 @@ def synthesize_stereo(
     z = torch.where(torch.isfinite(z), z, torch.full_like(z, max_depth_m))
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
 
+    d = _percentile_depth(z)
     if depth_processing:
-        d, edge_map = prepare_depth(z, image, fg, subject_enhance)
+        d = _overall_stretch(d)
+        d = _asym_bilateral(d, image, fg=fg)
+        edge_map0 = _edge_suppress(d)
+        d = _adaptive_blur(d, edge_map0)
+        edge_map = _edge_suppress(d)
     else:
-        # 绕过拉伸/归一化/增强/平滑/bilateral 整个步骤，只保留 percentile 归一化。
-        d = _percentile_depth(z)
         edge_map = _edge_suppress(d)
     edge_map = apply_normal_edge(edge_map, normal)
 
@@ -544,23 +427,24 @@ def synthesize_stereo(
     # band around the plane) is protected, while far distances recede harder.
     if convergence is None:
         convergence = _subject_median(d, fg)
-    x = d - convergence                                 # positive = near side
-    near = torch.clamp(x, min=0.0)                      # pop-out side
-    mid = torch.clamp(x, max=0.0)                       # protected mid-distance (slope 1)
-    far_over = torch.clamp(-x - DEPTH_EXPAND_BAND, min=0.0)
-    t = (far_over / DEPTH_EXPAND_BLEND).clamp(0.0, 1.0)
-    far_extra = far_over * (DEPTH_EXPAND_FAR - 1.0) * t
-    meta_final_depth = convergence + near * DEPTH_EXPAND_NEAR + mid - far_extra
-    # Re-center the expanded range so the subject sits on the screen plane:
-    # range expansion can push global stats far below the plane (e.g. heavy
-    # far background), which would bias every warp shift in one direction.
-    subj_mask = fg.bool() if fg is not None else (d > 0.5)
-    if subj_mask.sum().item() >= 100:
-        _center_bias = float(meta_final_depth[subj_mask].mean()) - convergence
-    else:
-        _center_bias = float(meta_final_depth.mean()) - convergence
-    meta_final_depth = meta_final_depth - _center_bias
-    d = meta_final_depth - DEPTH_PUSH_BACK
+    if range_expand:
+        x = d - convergence                            # positive = near side
+        near = torch.clamp(x, min=0.0)                 # pop-out side
+        mid = torch.clamp(x, max=0.0)                  # protected mid-distance (slope 1)
+        far_over = torch.clamp(-x - DEPTH_EXPAND_BAND, min=0.0)
+        t = (far_over / DEPTH_EXPAND_BLEND).clamp(0.0, 1.0)
+        far_extra = far_over * (DEPTH_EXPAND_FAR - 1.0) * t
+        meta_final_depth = convergence + near * DEPTH_EXPAND_NEAR + mid - far_extra
+        # Re-center the expanded range so the subject sits on the screen plane:
+        # range expansion can push global stats far below the plane (e.g. heavy
+        # far background), which would bias every warp shift in one direction.
+        subj_mask = fg.bool() if fg is not None else (d > 0.5)
+        if subj_mask.sum().item() >= 100:
+            _center_bias = float(meta_final_depth[subj_mask].mean()) - convergence
+        else:
+            _center_bias = float(meta_final_depth.mean()) - convergence
+        meta_final_depth = meta_final_depth - _center_bias
+        d = meta_final_depth - DEPTH_PUSH_BACK
     edgeW = _edge_fade(image.shape[-1], device)
 
     left, right, masks = _warp_eyes(image, d, strength, convergence, edgeW, edge_map=edge_map)
@@ -584,7 +468,7 @@ def synthesize_stereo(
         "right_valid": masks["right_valid"],
         "right_depth": masks["right_depth"],
         "disocclusion": hole,
-        "final_depth": meta_final_depth,
+        "final_depth": d,
         "consistency": {
             "mean": consistency_mean,
             "bad_pct": consistency_bad_pct,

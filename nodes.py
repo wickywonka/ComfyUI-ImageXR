@@ -11,16 +11,14 @@ import folder_paths
 from comfy import model_management as mm
 
 from .depth import create_estimator, fingerprint_model_files, list_model_files
-from .stereo import (
-    synthesize_stereo, auto_max_depth_m, subject_enhance_preset,
-    SUBJECT_ENHANCE_TIERS,
-)
+from .stereo import synthesize_stereo, auto_max_depth_m
 
 LATEST_DIR = os.path.join("imagexr", "latest")
 
 # Custom socket type carrying the metric depth payload between the two halves
 # of the pipeline: the depth estimation node and the parallax synthesis node.
-# Lets strength/subject_enhance be re-run without re-invoking the depth model.
+# Lets strength / depth_processing / range_expand be re-run without re-invoking
+# the depth model.
 DepthSocket = io.Custom("IMAGEXR_DEPTH")
 
 
@@ -197,13 +195,8 @@ def _disocclusion_mask(meta):
     return hole.float().unsqueeze(0)
 
 
-def _enhance_tier(subject_enhance):
-    """Normalized "low"/"medium"/"high"/"off" — the fingerprint/status-line value."""
-    return subject_enhance_preset(subject_enhance)[0]
-
-
-def _synthesize_stereo(image, depth, mask, strength, subject_enhance, normal=None,
-                     depth_processing=True):
+def _synthesize_stereo(image, depth, mask, strength, normal=None,
+                     depth_processing=True, range_expand=True):
     """Synthesize the side-by-side stereo pair from a metric depth map.
 
     image: (B, H, W, C) tensor (RGBA sources keep their alpha).
@@ -245,17 +238,17 @@ def _synthesize_stereo(image, depth, mask, strength, subject_enhance, normal=Non
         left, right, meta = synthesize_stereo(
             rgb.to(device), depth.to(device), strength, None, max_depth_m,
             fg=fg.to(device) if fg is not None else None,
-            subject_enhance=subject_enhance,
             normal=normal.to(device) if normal is not None else None,
             depth_processing=depth_processing,
+            range_expand=range_expand,
         )
         left, right = left.cpu(), right.cpu()
     else:
         left, right, meta = synthesize_stereo(
             rgb, depth, strength, None, max_depth_m, fg=fg,
-            subject_enhance=subject_enhance,
             normal=normal,
             depth_processing=depth_processing,
+            range_expand=range_expand,
         )
     if alpha_composite:
         alpha = fg_src.unsqueeze(0)  # (1, H, W)
@@ -358,7 +351,7 @@ class ImageXR_DepthToStereo(io.ComfyNode):
             description=(
                 "Synthesizes the rectified left/right pair from a metric depth map "
                 "estimated by ImageXR Mono To Depth. Changing strength / "
-                "subject_enhance / mask here does NOT re-run the depth model. "
+                "mask here does NOT re-run the depth model. "
                 "Connect stereo to the ImageXR VR Viewer (the required output "
                 "node) to preview and enter WebXR on the headset. Pass an RGBA "
                 "image to keep transparency (the pair floats in passthrough "
@@ -378,23 +371,21 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                             "0.004 weak / 0.006 mid / 0.009 strong.",
                 ),
                 io.Combo.Input(
-                    "subject_enhance", options=list(SUBJECT_ENHANCE_TIERS), default="off",
-                    tooltip="Subject enhancement: local stretching (near-region depth-gradient fill "
-                            "and gain curve) plus the frontal forehead bump (elliptical Gaussian bump). "
-                            "low = subtle / medium = stronger / high = max / off = skipped (default).",
-                ),
-                io.Combo.Input(
                     "depth_processing", options=["on", "off"], default="off",
                     display_name="Depth Processing",
-                    tooltip="Enable/disable the stretch + normalize + enhance + bilateral + blur "
-                            "preparation chain (default off: only percentile normalization plus "
-                            "normal fusion at the warp stage).",
+                    tooltip="Enable/disable the stretch + bilateral + edge-adaptive-blur preparation chain "
+                            "(default off: percentile normalization plus normal fusion).",
+                ),
+                io.Combo.Input(
+                    "range_expand", options=["on", "off"], default="on",
+                    display_name="Range Expand",
+                    tooltip="Skip/enable the range-expansion + center-bias + push-back preparation (the step "
+                            "that pops the subject out and recedes the far field). Default on.",
                 ),
                 io.Mask.Input(
                     "mask", optional=True,
-                    tooltip="Subject mask (white = subject). When provided, subject stretching / frontal "
-                            "bump / convergence-plane estimation run only on the subject region; when "
-                            "subject_enhance is off, mask affects only convergence-plane estimation; "
+                    tooltip="Subject mask (white = subject). When provided, the "
+                            "convergence-plane estimation runs only on the subject region; "
                             "the output stays RGB with the background kept. For transparency, pass an "
                             "RGBA image directly.",
                 ),
@@ -420,23 +411,19 @@ class ImageXR_DepthToStereo(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, depth, depth_normal=None, mask=None, strength=0.006, subject_enhance="off", depth_processing="off"):
+    def fingerprint_inputs(cls, image, depth, depth_normal=None, mask=None, strength=0.006, depth_processing="off", range_expand="on"):
         # Connected inputs (image/depth/depth_normal/mask) are skipped by the
         # framework; only the widgets that change the render need to be
         # fingerprinted.
-        return [strength, _enhance_tier(subject_enhance), depth_processing]
+        return [strength, depth_processing, range_expand]
 
     @classmethod
-    def execute(cls, image, depth, depth_normal=None, mask=None, strength=0.006, subject_enhance="off", depth_processing="off") -> io.NodeOutput:
-        stereo, meta = _synthesize_stereo(image, depth, mask, strength, subject_enhance,
+    def execute(cls, image, depth, depth_normal=None, mask=None, strength=0.006, depth_processing="off", range_expand="on") -> io.NodeOutput:
+        stereo, meta = _synthesize_stereo(image, depth, mask, strength,
                                          normal=depth_normal,
-                                         depth_processing=(depth_processing != "off"))
+                                         depth_processing=(depth_processing != "off"),
+                                         range_expand=(range_expand != "off"))
         status = f"strength {strength:.3f} · conv {meta['convergence']:.2f}(auto) · far {meta['max_depth_m']:.1f}m(auto)"
-        tier = _enhance_tier(subject_enhance)
-        if tier == "off":
-            status += " · enhance:off"
-        elif tier != "low":
-            status += f" · enhance:{tier}"
         if meta["alpha_composite"]:
             status += " · alpha"
         mask_out = _disocclusion_mask(meta)
@@ -452,7 +439,7 @@ class ImageXR_MonoToStereo(io.ComfyNode):
     """Convenience wrapper: depth estimation + parallax synthesis in one node.
 
     Kept for backward compatibility. For a workflow where strength /
-    subject_enhance / mask changes shouldn't re-run the depth model, use
+    mask changes shouldn't re-run the depth model, use
     ImageXR Mono To Depth + ImageXR Depth To Stereo instead.
     """
 
@@ -482,17 +469,16 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                             "0.004 weak / 0.006 mid / 0.009 strong.",
                 ),
                 io.Combo.Input(
-                    "subject_enhance", options=list(SUBJECT_ENHANCE_TIERS), default="off",
-                    tooltip="Subject enhancement: local stretching (near-region depth-gradient fill "
-                            "and gain curve) plus the frontal forehead bump (elliptical Gaussian bump). "
-                            "low = subtle / medium = stronger / high = max / off = skipped (default).",
-                ),
-                io.Combo.Input(
                     "depth_processing", options=["on", "off"], default="off",
                     display_name="Depth Processing",
-                    tooltip="Enable/disable the stretch + normalize + enhance + bilateral + blur "
-                            "preparation chain (default off: only percentile normalization plus "
-                            "normal fusion at the warp stage).",
+                    tooltip="Enable/disable the stretch + bilateral + edge-adaptive-blur preparation chain "
+                            "(default off: percentile normalization plus normal fusion).",
+                ),
+                io.Combo.Input(
+                    "range_expand", options=["on", "off"], default="on",
+                    display_name="Range Expand",
+                    tooltip="Skip/enable the range-expansion + center-bias + push-back preparation (the step "
+                            "that pops the subject out and recedes the far field). Default on.",
                 ),
                 io.Float.Input(
                     "pixels_mp", default=2.0, min=0.0, max=64.0, step=0.5,
@@ -503,9 +489,8 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                 ),
                 io.Mask.Input(
                     "mask", optional=True,
-                    tooltip="Subject mask (white = subject). When provided, subject stretching / frontal "
-                            "bump / convergence-plane estimation run only on the subject region; when "
-                            "subject_enhance is off, mask affects only convergence-plane estimation; "
+                    tooltip="Subject mask (white = subject). When provided, the "
+                            "convergence-plane estimation runs only on the subject region; "
                             "the output stays RGB with the background kept. For transparency, pass an "
                             "RGBA image directly.",
                 ),
@@ -523,31 +508,27 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, model, strength, subject_enhance, pixels_mp, mask=None, depth_processing="off"):
+    def fingerprint_inputs(cls, image, model, strength, pixels_mp, mask=None, depth_processing="off", range_expand="on"):
         # The default signature only carries the model filename; track size/mtime
         # of the weight file (and the shared FOV checkpoint) so that replacing a
         # same-named file also invalidates the cache. The pixel budget must be
         # part of the fingerprint or changing it leaves stale results.
-        return [*fingerprint_model_files(model), pixels_mp, _enhance_tier(subject_enhance), depth_processing]
+        return [*fingerprint_model_files(model), pixels_mp, depth_processing, range_expand]
 
     @classmethod
-    def execute(cls, image, model, strength, subject_enhance, pixels_mp, mask=None, depth_processing="off") -> io.NodeOutput:
+    def execute(cls, image, model, strength, pixels_mp, mask=None, depth_processing="off", range_expand="on") -> io.NodeOutput:
         batch = image[:1]
         h, w = batch.shape[1], batch.shape[2]
         rgb = batch[0][..., :3].permute(2, 0, 1).float()
         depth, focal, normal = _estimate_depth_impl(rgb, model, pixels_mp)
-        stereo, meta = _synthesize_stereo(batch, depth, mask, strength, subject_enhance,
+        stereo, meta = _synthesize_stereo(batch, depth, mask, strength,
                                          normal=normal,
-                                         depth_processing=(depth_processing != "off"))
+                                         depth_processing=(depth_processing != "off"),
+                                         range_expand=(range_expand != "off"))
         depth_img = _depth_preview(depth)
 
         focal_txt = f"f={focal:.0f}px" if focal else "f=—"
         status = f"{model} · {w}x{h} · {focal_txt} · strength {strength:.3f} · conv {meta['convergence']:.2f}(auto) · far {meta['max_depth_m']:.1f}m(auto)"
-        tier = _enhance_tier(subject_enhance)
-        if tier == "off":
-            status += " · enhance:off"
-        elif tier != "low":
-            status += f" · enhance:{tier}"
         if meta["alpha_composite"]:
             status += " · alpha"
         return io.NodeOutput(

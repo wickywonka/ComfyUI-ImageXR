@@ -13,7 +13,7 @@ from comfy.model_patcher import ModelPatcher
 
 from depth_pro_2 import PRESETS, DepthPro2
 from depth_pro_2.model import load_checkpoint
-from .base import DepthEstimator, DepthResult, release_to_cpu
+from .base import DepthEstimator, DepthResult
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -124,8 +124,14 @@ class DepthPro2Estimator(DepthEstimator):
         )
 
     def release(self) -> None:
-        """Move the weights off the GPU; the next predict reloads them."""
-        release_to_cpu(self.patcher.model)
+        """Free cached allocator blocks only.
+
+        Depth Pro 2 runs behind a ComfyUI ModelPatcher. Moving the inner module
+        to CPU by hand invalidates the patcher's load bookkeeping, and the next
+        load leaves some weights in float32 while the input is bfloat16. ComfyUI
+        offloads patched models safely on its own when VRAM is needed.
+        """
+        mm.soft_empty_cache()
 
 
 def create_estimator(model_file: str) -> DepthEstimator:

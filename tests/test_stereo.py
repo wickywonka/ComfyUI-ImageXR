@@ -7,6 +7,7 @@ import os
 import sys
 import unittest
 import importlib.util
+import math
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -426,6 +427,10 @@ class MetricParallaxTest(unittest.TestCase):
         self.assertEqual(meta["parallax"]["mode"], "metric")
         self.assertAlmostEqual(meta["display"]["distance_m"], 2.0, places=5)
         self.assertAlmostEqual(meta["display"]["focal_px"], 100.0)
+        self.assertAlmostEqual(meta["display"]["fov_h_deg"],
+                               math.degrees(2 * math.atan(48 / 200.0)), places=4)
+        self.assertAlmostEqual(meta["display"]["fov_v_deg"],
+                               math.degrees(2 * math.atan(32 / 200.0)), places=4)
 
     def test_metric_auto_distance_clamped(self):
         torch.manual_seed(14)
@@ -581,6 +586,9 @@ class VirtualRouteTest(unittest.TestCase):
         self.assertIsNone(meta["parallax"]["focal_px"])
         self.assertTrue(meta["parallax"]["range_expand_skipped"])
         self.assertGreater(float(meta["parallax"]["max_shift_px"]), 0.0)
+        # No-focal route mirrors the viewer's default frame: 1.13 m high at 1 m.
+        self.assertAlmostEqual(meta["display"]["fov_v_deg"],
+                               math.degrees(2 * math.atan(1.13 / 2.0)), places=2)
 
     def test_route_b_manual_screen_distance(self):
         torch.manual_seed(12)

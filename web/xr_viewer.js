@@ -22,6 +22,8 @@
  *   让图片内容融入背景而非矩形卡片；淡出宽度为世界空间常量，不随缩放变化。
  * - 立体节点可附带 geometry.json 显示契约：平面按 W*D/f 设置，摇杆改为等比推拉
  *   （距离与尺寸同比缩放，角尺寸和解码深度不变）；没有契约时保持旧的固定屏幕尺寸。
+ *   左上角显示 route / D / f / 图像 FOV，首帧后补上头显 IPD/FOV；IPD 与基线差
+ *   超过 5 mm 时控制台告警并在状态牌上标记。
  * - 每个手柄一条激光射线延伸到按钮墙面，端点带圆点光标；射线打中任一按钮
  *   时光标与射线变红。注视点按（gaze）模式只显示中心圆点。
  * - 两个按钮：白色 PNG 图标（左：眼睛 = 切换透视；右：叉 = 退出 VR）。横图放屏幕下方，竖图放图片上方。
@@ -142,6 +144,19 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
     }
   }
 
+  // Image angular size is fixed by focal and pixel size; the plane distance
+  // cancels out because screenW/H scale with it. Prefer the contract value so
+  // the node and the viewer cannot drift apart.
+  const imageFovH = contract?.fov_h_deg ??
+    (2 * Math.atan(screenW / (2 * baseDistance)) * 180 / Math.PI);
+  const imageFovV = contract?.fov_v_deg ??
+    (2 * Math.atan(screenH / (2 * baseDistance)) * 180 / Math.PI);
+  console.log(
+    `[ImageXR] image FOV ${imageFovH.toFixed(1)}° x ${imageFovV.toFixed(1)}°`
+    + ` · plane ${baseDistance.toFixed(2)}m`
+    + (contract?.focal_px ? ` · f ${contract.focal_px.toFixed(1)}px` : " · legacy")
+  );
+
   // 透视（immersive-ar）要求 canvas 透明且可见（display:none 会让 Quest 浏览器
   // 不合成 passthrough 层）。XR 期间头显显示的是 XR 层而非页面，透明 canvas 无副作用。
   let renderer = null;
@@ -260,6 +275,27 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
   const screen = new THREE.Mesh(new THREE.PlaneGeometry(screenW, screenH), screenMat);
   screen.position.set(0, 0, 0);
   screenGroup.add(screen);
+
+  // Calibration status at the top-left of the image: plane/focal/FOV first,
+  // then the headset IPD/FOV once the first XR frame has updated the eyes.
+  let statusLabel = null;
+  const statusLines = [];
+  if (calibrated) {
+    const labelW = Math.min(screenW * 0.7, 1.0);
+    const labelH = labelW * 0.5;
+    statusLabel = makeStatusLabel(labelW, labelH);
+    statusLabel.mesh.position.set(
+      -screenW / 2 + labelW / 2 + 0.02,
+      screenH / 2 - labelH / 2 - 0.02,
+      0.01,
+    );
+    screenGroup.add(statusLabel.mesh);
+    statusLines.push(`route ${contract.route ?? "calibrated"}`);
+    statusLines.push(`plane ${baseDistance.toFixed(2)}m · f ${contract.focal_px.toFixed(0)}px`);
+    statusLines.push(`image ${imageFovH.toFixed(1)}° x ${imageFovV.toFixed(1)}°`);
+    statusLines.push(`baseline ${Number(contract.baseline_mm ?? 0).toFixed(1)}mm`);
+    statusLabel.setLines(statusLines);
+  }
 
   // 右下角缩放把手：扳机键（buttons[0] = trigger）按住 + 指向右下角 → 以图片中心为轴缩放整张图片。
   // 把手为白色发光点，中心略微外偏贴近右下角（发光由中心亮向边缘暗渐变）。
@@ -389,7 +425,58 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
 
   const refSpace = () => renderer.xr.getReferenceSpace();
 
+  // One-shot headset metrics: IPD from the per-eye camera positions, FOV from
+  // the per-eye projection matrix. Logged and shown on the status label.
+  const reportXrMetrics = () => {
+    const xrCam = renderer.xr.getCamera();
+    const eyes = xrCam.cameras || [];
+    let ipdMm = 0;
+    if (eyes.length >= 2) {
+      const a = new THREE.Vector3();
+      const b = new THREE.Vector3();
+      eyes[0].getWorldPosition(a);
+      eyes[1].getWorldPosition(b);
+      ipdMm = a.distanceTo(b) * 1000;
+    }
+    let headsetFovH = 0;
+    let headsetFovV = 0;
+    if (eyes.length >= 1) {
+      const p = eyes[0].projectionMatrix.elements;
+      if (p[0] > 1e-6 && p[5] > 1e-6) {
+        const l = (p[8] - 1) / p[0];
+        const r = (p[8] + 1) / p[0];
+        const bottom = (p[9] - 1) / p[5];
+        const top = (p[9] + 1) / p[5];
+        headsetFovH = (Math.atan(r) - Math.atan(l)) * 180 / Math.PI;
+        headsetFovV = (Math.atan(top) - Math.atan(bottom)) * 180 / Math.PI;
+      }
+    }
+    const baselineMm = Number(contract?.baseline_mm ?? 0);
+    const mismatch = baselineMm > 0 && ipdMm > 0 ? Math.abs(ipdMm - baselineMm) : 0;
+    console.log(
+      `[ImageXR] ipd ${ipdMm > 0 ? ipdMm.toFixed(1) : "n/a"}mm`
+      + ` · headset FOV ${headsetFovH.toFixed(1)}° x ${headsetFovV.toFixed(1)}°`
+    );
+    if (mismatch > 5) {
+      console.warn(
+        `[ImageXR] headset IPD ${ipdMm.toFixed(1)}mm differs from synthesis baseline `
+        + `${baselineMm.toFixed(1)}mm; depth scale is off by ${(ipdMm / baselineMm).toFixed(3)}x. `
+        + `Re-synthesize with stereo_baseline_mm set to the headset IPD.`
+      );
+    }
+    if (statusLabel) {
+      statusLines.push(ipdMm > 0
+        ? `ipd ${ipdMm.toFixed(1)}mm${mismatch > 5 ? " (baseline mismatch)" : ""}`
+        : "ipd n/a");
+      if (headsetFovH > 0) {
+        statusLines.push(`headset ${headsetFovH.toFixed(1)}° x ${headsetFovV.toFixed(1)}°`);
+      }
+      statusLabel.setLines(statusLines);
+    }
+  };
+
   let lastTime = null;
+  let metricsChecked = false;
   let moveOffset = 0;   // + 表示朝头部方向前进（距离变近）
   let smoothStick = 0;
   let dragX = 0, dragY = 0;   // 屏幕在空间中的 x/y 偏移（抓握拖动产生）
@@ -693,6 +780,11 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
     }
 
     renderer.render(scene, camera);
+
+    if (!metricsChecked && renderer.xr.isPresenting) {
+      metricsChecked = true;
+      reportXrMetrics();
+    }
   });
 
   return { close: () => session.end().catch(() => {}) };
@@ -706,6 +798,34 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
 export function isImageXRActive() {
   return active !== null && active.running;
 }
+
+function makeStatusLabel(widthM, heightM) {
+  const canvas = document.createElement("canvas");
+  canvas.width = 640;
+  canvas.height = 320;
+  const ctx = canvas.getContext("2d");
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.MeshBasicMaterial({
+    map: tex, transparent: true, depthWrite: false,
+  });
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(widthM, heightM), mat);
+  mesh.renderOrder = 20;
+  const setLines = (lines) => {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "rgba(0,0,0,0.6)";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#fff";
+    ctx.font = "22px monospace";
+    ctx.textBaseline = "top";
+    for (let i = 0; i < Math.min(lines.length, 6); i++) {
+      ctx.fillText(lines[i], 16, 14 + i * 34);
+    }
+    tex.needsUpdate = true;
+  };
+  return { mesh, setLines };
+}
+
 
 function makeGlowDotTexture() {
   // 白色径向发光点：中心亮，向边缘逐渐变暗直至透明。

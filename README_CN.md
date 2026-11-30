@@ -41,6 +41,13 @@
 - **virtual_near_m / virtual_far_m**（默认 0.3 / 10 m）：仅无焦距路线。主体平面映射到屏幕距离，远近两端按对数映射成虚拟深度。
 - **depth_processing**（默认 off）：开关 RGB-guided bilateral + edge-adaptive-blur 预处理链（默认关闭，仅使用 percentile 归一化 + 可选 normal 融合）。
 
+## 静态对齐与限制
+
+- viewer 按 `geometry.json` 中的契约放置平面：尺寸 `W×D/f`、距离 `D`，因此图像角尺寸等于 `2×atan(W/(2f))`。契约里同时给出 `fov_h_deg` / `fov_v_deg`，两侧不会再各自计算。
+- 会话第一帧后，viewer 从 XR 双眼相机位置估算头显 IPD，并从投影矩阵读取头显 FOV，写入控制台，同时显示在画面左上角的状态牌上。
+- 头显 IPD 与 `stereo_baseline_mm` 相差超过 5 mm 时，控制台会告警，状态牌标记 `baseline mismatch`。此时深度比例会按 IPD 比值偏移，建议按头显 IPD 重新生成。
+- 几何只在标称姿态成立：屏幕是世界锁定的，头动不会产生新的运动视差。需要走两步仍看到侧面的体验，需要另行实现深度重投影。
+
 ## 深度模型
 
 权重统一放置在 `ComfyUI/models/depth/` 目录下。

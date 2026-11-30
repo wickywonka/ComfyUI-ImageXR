@@ -44,6 +44,13 @@ When both are connected, the mask takes priority, and the output is RGB.
 - **depth_processing** (default off): turns the RGB-guided bilateral + edge-adaptive-blur preparation chain on/off (skipped by default, keeping percentile normalization + optional normal fusion).
 - **range_expand** (default on): turns the range-expansion + center-bias preparation on/off (amplifies the near side and compresses the far disparity). Turn it off to feed the percentile-normalized depth (+ optional normal fusion) directly to the warp. Ignored whenever `stereo_baseline_mm` > 0: both calibrated routes need an untouched depth axis.
 
+## Static alignment and limits
+
+- The viewer places the plane from `geometry.json`: size `W*D/f` at distance `D`, so the image angular size is exactly `2*atan(W/(2f))`. The contract also carries `fov_h_deg` / `fov_v_deg`, so the node and the viewer cannot drift apart.
+- After the first XR frame, the viewer estimates the headset IPD from the per-eye camera positions and reads the headset FOV from the projection matrix. Both go to the console and to the status label at the top-left of the image.
+- If the headset IPD differs from `stereo_baseline_mm` by more than 5 mm, the console warns and the label marks `baseline mismatch`. The depth scale is off by the IPD ratio; re-synthesize with the headset IPD.
+- The geometry is correct only at the nominal pose: the plane is world-locked, so head movement does not reveal new parallax. A true walk-around view needs depth reprojection.
+
 ## Depth models
 
 Weights are placed in `ComfyUI/models/depth/`.

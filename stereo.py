@@ -859,6 +859,10 @@ def synthesize_stereo(
             "height": int(d.shape[0]),
             "baseline_mm": float(baseline_mm),
         }
+        display["fov_h_deg"] = math.degrees(
+            2.0 * math.atan(display["width"] / (2.0 * screen_focal)))
+        display["fov_v_deg"] = math.degrees(
+            2.0 * math.atan(display["height"] / (2.0 * screen_focal)))
     aux = None
     if alpha is not None:
         aux = alpha.to(device, dtype=torch.float32)

@@ -10,7 +10,7 @@ import torch
 import folder_paths
 from comfy import model_management as mm
 
-from .base import DepthEstimator, DepthResult
+from .base import DepthEstimator, DepthResult, release_to_cpu
 
 # Registered in ComfyUI model folder ``models/depth``.
 DEPTH_FOLDER = "depth"
@@ -78,7 +78,9 @@ class MoGeEstimator(DepthEstimator):
         logging.info("ImageXR: loaded MoGe %s from %s", self.version, main_path)
 
     def predict(self, image: torch.Tensor, f_px: Optional[float] = None) -> DepthResult:
-        device = next(self.model.parameters()).device
+        device = mm.get_torch_device()
+        if next(self.model.parameters()).device != device:
+            self.model.to(device)
         model = self.model
 
         x = image.to(device, non_blocking=True).float()
@@ -115,6 +117,10 @@ class MoGeEstimator(DepthEstimator):
             inverse_depth=None,
             normal=normal,
         )
+
+    def release(self) -> None:
+        """Move the weights off the GPU; the next predict reloads them."""
+        release_to_cpu(self.model)
 
 
 def create_estimator(model_file: str) -> DepthEstimator:

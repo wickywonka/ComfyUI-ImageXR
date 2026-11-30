@@ -7,6 +7,24 @@ from typing import Optional
 import torch
 
 
+def release_to_cpu(model) -> None:
+    """Best-effort offload of a model module to CPU and free the GPU cache.
+
+    Called when another depth backend becomes active; the next predict moves
+    the module back to the compute device. Failures are non-fatal: the model
+    simply stays where it is and ComfyUI's own memory management applies.
+    """
+    try:
+        model.to("cpu")
+    except Exception:
+        return
+    try:
+        from comfy import model_management as mm
+        mm.soft_empty_cache()
+    except Exception:
+        pass
+
+
 @dataclass
 class DepthResult:
     """Metric depth at the input image's native resolution.
@@ -40,4 +58,10 @@ class DepthEstimator(ABC):
             image: (3, H, W) float32 in [0, 1] on CPU.
             f_px: Focal length in input pixels; None lets the estimator pick
                 (auto FOV estimation when it supports one).
+        """
+
+    def release(self) -> None:
+        """Move the model off the compute device; the next predict reloads it.
+
+        Default no-op for adapters that manage their own memory.
         """

@@ -13,7 +13,7 @@ from comfy.model_patcher import ModelPatcher
 
 from depth_pro_2 import PRESETS, DepthPro2
 from depth_pro_2.model import load_checkpoint
-from .base import DepthEstimator, DepthResult
+from .base import DepthEstimator, DepthResult, release_to_cpu
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -122,6 +122,10 @@ class DepthPro2Estimator(DepthEstimator):
             if pred["inverse_depth"] is not None
             else None,
         )
+
+    def release(self) -> None:
+        """Move the weights off the GPU; the next predict reloads them."""
+        release_to_cpu(self.patcher.model)
 
 
 def create_estimator(model_file: str) -> DepthEstimator:

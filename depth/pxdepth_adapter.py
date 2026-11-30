@@ -11,7 +11,7 @@ import torch.nn.functional as F
 import folder_paths
 from comfy import model_management as mm
 
-from .base import DepthEstimator, DepthResult
+from .base import DepthEstimator, DepthResult, release_to_cpu
 
 # Registered in ComfyUI model folder ``models/depth``.
 DEPTH_FOLDER = "depth"
@@ -78,7 +78,9 @@ class PXDepthEstimator(DepthEstimator):
 
     @torch.no_grad()
     def predict(self, image: torch.Tensor, f_px: Optional[float] = None) -> DepthResult:
-        device = next(self.net.parameters()).device
+        device = mm.get_torch_device()
+        if next(self.net.parameters()).device != device:
+            self.net.to(device)
         h_in, w_in = image.shape[-2:]
 
         patch = self.net.patch_size
@@ -111,6 +113,10 @@ class PXDepthEstimator(DepthEstimator):
             focallength_px=None,
             inverse_depth=None,
         )
+
+    def release(self) -> None:
+        """Move the weights off the GPU; the next predict reloads them."""
+        release_to_cpu(self.net)
 
 
 def create_estimator(model_file: str) -> DepthEstimator:

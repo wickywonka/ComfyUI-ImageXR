@@ -12,7 +12,7 @@ import folder_paths
 from comfy import model_management as mm
 from safetensors.torch import load_file
 
-from .base import DepthEstimator, DepthResult
+from .base import DepthEstimator, DepthResult, release_to_cpu
 
 # Registered in ComfyUI model folder ``models/depth``.
 DEPTH_FOLDER = "depth"
@@ -75,7 +75,9 @@ class DA3Estimator(DepthEstimator):
 
     @torch.no_grad()
     def predict(self, image: torch.Tensor, f_px: Optional[float] = None) -> DepthResult:
-        device = next(self.net.parameters()).device
+        device = mm.get_torch_device()
+        if next(self.net.parameters()).device != device:
+            self.net.to(device)
         processor = self._get_processor()
 
         img = image.detach().permute(1, 2, 0).float()   # (H, W, 3) CPU
@@ -109,6 +111,10 @@ class DA3Estimator(DepthEstimator):
             focallength_px=None,   # DA3Mono has no camera head; no focal available
             inverse_depth=None,
         )
+
+    def release(self) -> None:
+        """Move the weights off the GPU; the next predict reloads them."""
+        release_to_cpu(self.net)
 
 
 def create_estimator(model_file: str) -> DepthEstimator:

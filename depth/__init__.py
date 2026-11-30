@@ -22,20 +22,34 @@ _MOGE_FILE_RE = re.compile(r"moge-([123])-.*\.pt$")
 _DA3_FILE_RE = re.compile(r"(da3mono|da3metric)-large-.*\.safetensors$")
 _PXDEPTH_FILE_RE = re.compile(r"pxdepth-.*\.pt$")
 
+# Only one depth model stays on the compute device. Switching backends moves
+# the previous one to CPU; its adapter cache keeps the object so switching
+# back does not reload the weights from disk.
+_ACTIVE: DepthEstimator | None = None
+
 
 def list_model_files() -> list[str]:
     return sorted(_list_pro_2() + _list_moge() + _list_da3() + _list_pxdepth())
 
 
 def create_estimator(model_file: str) -> DepthEstimator:
+    global _ACTIVE
+    # Release the previous backend before constructing a new one: loading the
+    # next model while the old one still holds VRAM can OOM on large models.
+    if _ACTIVE is not None and getattr(_ACTIVE, "model_file", None) != model_file:
+        _ACTIVE.release()
+        _ACTIVE = None
     base = os.path.basename(model_file)
     if _MOGE_FILE_RE.search(base):
-        return _create_moge(model_file)
-    if _DA3_FILE_RE.search(base):
-        return _create_da3(model_file)
-    if _PXDEPTH_FILE_RE.search(base):
-        return _create_pxdepth(model_file)
-    return _create_pro_2(model_file)
+        est = _create_moge(model_file)
+    elif _DA3_FILE_RE.search(base):
+        est = _create_da3(model_file)
+    elif _PXDEPTH_FILE_RE.search(base):
+        est = _create_pxdepth(model_file)
+    else:
+        est = _create_pro_2(model_file)
+    _ACTIVE = est
+    return est
 
 
 def fingerprint_model_files(model_file: str) -> list:

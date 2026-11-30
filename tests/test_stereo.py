@@ -6,6 +6,7 @@ stereo.py / depth_refine.py import only torch, so they load without comfy_api.
 import os
 import sys
 import unittest
+import importlib.util
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -637,6 +638,19 @@ class WarpBlockBudgetTest(unittest.TestCase):
         a = torch.zeros(512, 1024)
         r1, _ = stereo._scan_block_rows(512, 1024, 0, a, 100, 1 << 20)
         self.assertEqual(r1, 100)
+
+
+class ModelReleaseTest(unittest.TestCase):
+    def test_release_to_cpu_moves_module(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        spec = importlib.util.spec_from_file_location(
+            "imagexr_depth_base", os.path.join(root, "depth", "base.py"))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod   # dataclasses resolve their module here
+        spec.loader.exec_module(mod)
+        model = torch.nn.Linear(2, 2)
+        mod.release_to_cpu(model)
+        self.assertEqual(next(model.parameters()).device.type, "cpu")
 
 
 if __name__ == "__main__":

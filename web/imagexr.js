@@ -101,7 +101,6 @@ app.registerExtension({
           await enterImageXR({
             left: node.__leftUrl,
             right: node.__rightUrl,
-            geometry: node.__geometryUrl,
             passthrough: getPreferredPassthrough(),
           });
         } catch (e) {
@@ -118,7 +117,6 @@ app.registerExtension({
         node.__stereoUrl = latestUrl("stereo.png");
         node.__leftUrl = latestUrl("left.png");
         node.__rightUrl = latestUrl("right.png");
-        node.__geometryUrl = latestUrl("geometry.json");
         placeholder.style.display = "none";
         img.src = node.__stereoUrl;
         if (message && message.status && message.status[0]) {

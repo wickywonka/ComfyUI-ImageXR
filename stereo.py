@@ -50,10 +50,6 @@ NORMAL_RELIEF_SIGN = 1.0
 # 仅主体 mask 存在时生效，羽化 mask 保证边界连续。隐藏常量。
 DEPTH_RELIEF_GAIN = 0.6
 
-# 度量视差安全上限：focal + baseline 模式下，单眼位移不超过图像较短边的该比例。
-# 深度异常值（近端尖峰）会让 f*B/z 爆掉扫描宽度，必须限幅。隐藏常量。
-METRIC_MAX_SHIFT_FRAC = 0.02
-
 # warp 分块元素预算：单块扫描的 行 × 列 × 扫描宽度 上限。按元素而不是
 # 列数分块，强视差/高分辨率下峰值显存不会失控。隐藏常量。
 WARP_BLOCK_ELEMENTS = 8 << 20
@@ -62,37 +58,10 @@ WARP_BLOCK_ELEMENTS = 8 << 20
 # 按距离混合；否则只取更远（背景）的一侧，避免前景颜色渗入孔洞。隐藏常量。
 HOLE_FILL_BLEND_DEPTH = 0.05
 
-# 可信交点判断线：相邻采样列的单眼位移差超过该像素数时，视为跨越深度断层的
-# 虚假交点（线性插值无法跨过跳变）。判断线随全场最大位移缩放：
-# 0.25 × max|a|，下限 2 px（小图/弱效果保持原行为），上限 8 px（大图/强效果
-# 避免把合法轮廓斜坡误判为断层）。隐藏常量。
-ROOT_JUMP_FRAC = 0.25
-ROOT_JUMP_MIN_PX = 2.0
-ROOT_JUMP_MAX_PX = 8.0
-
-# 挖空预算：整张图被拒绝的比例超过该值时，把判断线放宽一倍重扫一次，
-# 避免噪点深度整片被填。只放宽、不全部信任（全部信任会让假交点重新回来）。
-HOLE_BUDGET_FRAC = 0.05
-HOLE_BUDGET_RELAX = 2.0
-
-# 标定路线的屏幕平面（平面放置距离，米）。
-# 自动值夹紧在 0.5-4 m（人像/室内 + AR 房间）；手动 screen_distance_m 允许 0.2-10 m。
-SCREEN_DISTANCE_AUTO_MIN_M = 0.5
-SCREEN_DISTANCE_AUTO_MAX_M = 4.0
-SCREEN_DISTANCE_MIN_M = 0.2
-SCREEN_DISTANCE_MAX_M = 10.0
-
-# 无焦距路线（虚拟度量）的默认值：屏幕距离与虚拟深度范围（米）。
-VIRTUAL_SCREEN_DISTANCE_M = 1.0
-VIRTUAL_NEAR_M = 0.3
-VIRTUAL_FAR_M = 10.0
-
-# 与 web/xr_viewer.js 的默认屏幕尺寸保持一致，用于无焦距路线的等效焦距：
-# 竖图固定 1.13 m 高，横图宽度封顶 1.6 m。
-VIEWER_FRAME_H_M = 1.13
-VIEWER_LANDSCAPE_MAX_W_M = 1.6
-
-
+# 可信交点上限：相邻采样列的单眼位移差超过该像素数时，视为跨越深度断层的
+# 虚假交点（线性插值无法跨过跳变）。该区间不参与「最近深度胜出」，对应输出
+# 像素成为遮挡孔洞，再由相邻背景填充。隐藏常量。
+ROOT_MAX_JUMP_PX = 2.0
 
 
 def _smoothstep(x: torch.Tensor, e0: float, e1: float) -> torch.Tensor:
@@ -309,21 +278,8 @@ def _edge_fade(w: int, device) -> torch.Tensor:
     return _smoothstep(torch.minimum(x, 1.0 - x), 0.0, 0.012)
 
 
-def _jump_tolerance(max_shift_px: float) -> float:
-    """Trust line for the crossing scan, scaled by the largest shift on screen.
-
-    25% of the maximum shift, clamped to 2-8 px. The floor keeps small images
-    and weak parallax at the old behavior; the ceiling stops a high-resolution
-    or strong-parallax frame from rejecting valid contour ramps as
-    discontinuities.
-    """
-    return min(max(ROOT_JUMP_FRAC * float(max_shift_px), ROOT_JUMP_MIN_PX),
-               ROOT_JUMP_MAX_PX)
-
-
 def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
-              reach: int, w: int, u: torch.Tensor,
-              jump_tol: float = ROOT_JUMP_MIN_PX) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+              reach: int, w: int, u: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Occlusion-aware crossing scan for one block of rows.
 
     Returns (source_x, has_crossing, picked_depth) per (block-row, column):
@@ -331,11 +287,10 @@ def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
     source depth at that crossing (nearer = 1).
 
     A crossing is trusted only when the shift changes gradually across its tap
-    pair (|jump| <= jump_tol): a depth discontinuity makes the linear
-    interpolation produce a root that does not exist, which would paint
-    foreground into the exposed band. Untrusted intervals are dropped, so
-    those pixels come back as holes and the caller fills them from the
-    surrounding background.
+    pair: a depth discontinuity makes the linear interpolation produce a root
+    that does not exist, which would paint foreground into the exposed band.
+    Untrusted intervals are dropped, so those pixels come back as holes and
+    the caller fills them from the surrounding background.
     """
     t_view = t.view(1, 1, -1)
     e = t_view + off_src
@@ -351,7 +306,7 @@ def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
     t_idx = torch.arange(2 * reach, device=off_src.device, dtype=torch.float32)
     root_t = (t_idx.view(1, 1, -1) + f) - reach               # (hb, W, T-1)
     d_root = d_src[..., :-1] + f * (d_src[..., 1:] - d_src[..., :-1])
-    score = torch.where(cross & (jump <= jump_tol), d_root,
+    score = torch.where(cross & (jump <= ROOT_MAX_JUMP_PX), d_root,
                         torch.full_like(d_root, -1e9))
     best = score.argmax(-1)                                   # (hb, W)
     best_t = torch.gather(root_t, 2, best.unsqueeze(-1)).squeeze(-1)
@@ -460,29 +415,18 @@ def _scan_block_rows(h: int, w: int, r0: int, a: torch.Tensor,
 def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
                conv: float, edgeW: torch.Tensor, chunk_rows: int | None = None,
                edge_map: torch.Tensor | None = None,
-               shift_px: torch.Tensor | None = None,
                aux: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Occlusion-aware inverse gather for both eyes, sharing the row-wise gathers.
 
     For each output column u, solve  e(t) = t + a(u+t) = 0  over the disparity
     span and keep the crossing with the NEAREST (largest) depth — that is what
-    occlusion means. a is the signed left-eye shift (strength or metric).
+    occlusion means. a is the signed left-eye shift.
     Ported from the reference app's offset-search + Newton refine, done in one
     vectorised scan (still image, no temporal).
 
     edge_map (a 0..1 ramp, high along hard depth boundaries) is only an
     auxiliary stabiliser: it shrinks the shift near silhouettes so the crossing
     scan has less work to do.
-
-    shift_px replaces the strength-based shift with an explicit signed
-    left-eye displacement map in pixels (focal-length mode). The right eye is
-    its negation, as with the strength path.
-
-    The trust line for rejecting false crossings scales with the largest shift
-    (2-8 px). If the gate leaves more than HOLE_BUDGET_FRAC of the image as
-    holes, the line is relaxed once (doubled, capped at 8 px) and the scan is
-    repeated; the effective values are reported in masks["jump_tol_px"] and
-    masks["jump_tol_relaxed"].
 
     aux (C, H, W), e.g. an alpha channel, is warped with the same per-eye
     coordinates and the same hole fill, so transparency follows the parallax.
@@ -505,10 +449,7 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     # Fraction is taken of the shorter dimension so landscape images do not
     # get disproportionately larger physical shifts.
     span = min(h, w)
-    if shift_px is None:
-        a = 0.5 * strength * span * (d - conv) * edgeW.view(1, w)   # (H, W)
-    else:
-        a = shift_px * edgeW.view(1, w)
+    a = 0.5 * strength * span * (d - conv) * edgeW.view(1, w)      # (H, W)
     a = a * (1.0 - EDGE_SUPPRESS_MAX * edge_map)
 
     u = torch.arange(w, device=device)
@@ -523,42 +464,25 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     depth_r = torch.zeros(h, w, device=device)
     rows = torch.arange(h, device=device)
 
-    # The trust line and the hole budget are image-global so the result stays
-    # independent of the row-chunk size (see the per-row equivalence test).
-    jump_tol = _jump_tolerance(float(a.abs().max().item()))
-    jump_relaxed = False
-    for _attempt in range(2):
-        if _attempt > 0:
-            # One relaxation only: double the line before the second scan so
-            # the reported value matches the scan that produced the result.
-            jump_tol = min(jump_tol * HOLE_BUDGET_RELAX, ROOT_JUMP_MAX_PX)
-            jump_relaxed = True
-        r0 = 0
-        while r0 < h:
-            # Rows are capped by both the column budget and hb*w*T element
-            # budget; the reach is recomputed when the block shrinks.
-            r1, reach = _scan_block_rows(h, w, r0, a, chunk_rows)
-            hb = r1 - r0
-            T = 2 * reach + 1
-            ti = torch.arange(-reach, reach + 1, device=device)   # long (indexing)
-            t = ti.float()                                        # float (e math)
-            xs = (u.view(-1, 1) + ti.view(1, -1)).clamp(0, w - 1)  # (W, T)
-            gi = rows[r0:r1].view(hb, 1, 1) * w + xs.view(1, w, T)  # (hb, W, T)
-            off_src = a_flat[gi]                                  # (hb, W, T)
-            d_src = d_flat[gi]                                    # (hb, W, T)
+    r0 = 0
+    while r0 < h:
+        # Rows are capped by both the column budget and hb*w*T element
+        # budget; the reach is recomputed when the block shrinks.
+        r1, reach = _scan_block_rows(h, w, r0, a, chunk_rows)
+        hb = r1 - r0
+        T = 2 * reach + 1
+        ti = torch.arange(-reach, reach + 1, device=device)   # long (indexing)
+        t = ti.float()                                        # float (e math)
+        xs = (u.view(-1, 1) + ti.view(1, -1)).clamp(0, w - 1)  # (W, T)
+        gi = rows[r0:r1].view(hb, 1, 1) * w + xs.view(1, w, T)  # (hb, W, T)
+        off_src = a_flat[gi]                                  # (hb, W, T)
+        d_src = d_flat[gi]                                    # (hb, W, T)
 
-            x_final_l[r0:r1], valid_l[r0:r1], depth_l[r0:r1] = _scan_eye(
-                off_src, d_src, t, reach, w, u, jump_tol)
-            x_final_r[r0:r1], valid_r[r0:r1], depth_r[r0:r1] = _scan_eye(
-                -off_src, d_src, t, reach, w, u, jump_tol)
-            r0 = r1
-
-        # Hole budget: if the gate rejected too much of the image, relax the
-        # line once instead of trusting every crossing (which brings the fake
-        # roots back). This is global, so chunking cannot change the result.
-        hole_frac = float((((~valid_l) | (~valid_r)).float().mean()))
-        if hole_frac <= HOLE_BUDGET_FRAC or jump_tol >= ROOT_JUMP_MAX_PX:
-            break
+        x_final_l[r0:r1], valid_l[r0:r1], depth_l[r0:r1] = _scan_eye(
+            off_src, d_src, t, reach, w, u)
+        x_final_r[r0:r1], valid_r[r0:r1], depth_r[r0:r1] = _scan_eye(
+            -off_src, d_src, t, reach, w, u)
+        r0 = r1
 
     gy = (torch.arange(h, device=device, dtype=torch.float32).view(-1, 1).expand(h, w)
           * 2.0 / max(h - 1, 1)) - 1.0
@@ -581,8 +505,7 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
             a = _fill_disocclusion(a, valid, picked)
             aux_outs.append(a.clamp_(0.0, 1.0))
     masks = {"left_valid": valid_l, "left_depth": depth_l,
-             "right_valid": valid_r, "right_depth": depth_r,
-             "jump_tol_px": jump_tol, "jump_tol_relaxed": jump_relaxed}
+             "right_valid": valid_r, "right_depth": depth_r}
     if aux_outs:
         masks["left_aux"], masks["right_aux"] = aux_outs[0], aux_outs[1]
     return outs[0], outs[1], masks
@@ -601,87 +524,6 @@ def _compress_far_disparity(d: torch.Tensor, convergence: float) -> torch.Tensor
     )
 
 
-def _z_from_normalized(d: torch.Tensor, depth_lo: torch.Tensor,
-                       depth_hi: torch.Tensor) -> torch.Tensor:
-    """Metric depth of a normalized-depth value (inverse percentile map)."""
-    return torch.exp(-(depth_lo + d * (depth_hi - depth_lo)))
-
-
-def _normalized_from_z(z: float, depth_lo: torch.Tensor,
-                       depth_hi: torch.Tensor) -> float:
-    """Normalized depth of a metric depth (forward percentile map, scalar)."""
-    span = float(depth_hi - depth_lo)
-    if abs(span) < 1e-8:
-        return 0.5
-    return (-math.log(max(float(z), MIN_DEPTH_M)) - float(depth_lo)) / span
-
-
-def _viewer_default_focal(h: int, w: int) -> float:
-    """Equivalent focal in source pixels for the viewer's default screen size.
-
-    Mirrors web/xr_viewer.js: portrait keeps a 1.13 m screen height, landscape
-    caps the width at 1.6 m. Using the same rule keeps the no-focal route's
-    default framing unchanged.
-    """
-    aspect = w / max(h, 1)
-    screen_h = VIEWER_FRAME_H_M
-    screen_w = screen_h * aspect
-    if aspect >= 1.0 and screen_w > VIEWER_LANDSCAPE_MAX_W_M:
-        screen_w = VIEWER_LANDSCAPE_MAX_W_M
-        screen_h = screen_w / aspect
-    return h / max(screen_h, 1e-6)
-
-
-def _virtual_depth(d: torch.Tensor, convergence: float, screen_m: float,
-                   near_m: float, far_m: float) -> torch.Tensor:
-    """Map normalized depth to a chosen virtual metric range.
-
-    The subject median (convergence) maps exactly to screen_m; d=1 maps to
-    near_m and d=0 maps to far_m, each side on a log scale. This is the
-    no-focal counterpart of the metric depth axis: a controlled, self-consistent
-    world scale instead of an arbitrary strength.
-    """
-    c = min(max(float(convergence), 0.05), 0.95)
-    near = min(max(float(near_m), MIN_DEPTH_M), screen_m * 0.95)
-    far = max(float(far_m), screen_m * 1.05)
-    t = d.clamp(0.0, 1.0)
-    near_t = ((t - c) / (1.0 - c)).clamp(min=0.0)
-    far_t = ((c - t) / c).clamp(min=0.0)
-    z_near = screen_m * (near / screen_m) ** near_t
-    z_far = screen_m * (far / screen_m) ** far_t
-    return torch.where(t >= c, z_near, z_far)
-
-
-def _disparity_shift(z: torch.Tensor, screen_m: float, focal_px: float,
-                     baseline_mm: float, max_depth_m: float,
-                     span: int) -> torch.Tensor:
-    """Per-eye disparity in source pixels for a metric or virtual depth map."""
-    z = z.clamp(MIN_DEPTH_M, max_depth_m)
-    screen = max(float(screen_m), MIN_DEPTH_M)
-    shift = 0.5 * float(focal_px) * (baseline_mm / 1000.0) * (1.0 / z - 1.0 / screen)
-    cap = METRIC_MAX_SHIFT_FRAC * span
-    return shift.clamp_(-cap, cap)
-
-
-def _metric_shift(d: torch.Tensor, depth_lo: torch.Tensor, depth_hi: torch.Tensor,
-                  convergence: float, focal_px: float, baseline_mm: float,
-                  max_depth_m: float, span: int) -> torch.Tensor:
-    """Per-eye disparity in input pixels from a focal length and a baseline.
-
-    Parallel-camera geometry: the total disparity between the eyes is f*B/z,
-    so at metric depth z the signed half-shift is
-    0.5*f*B*(1/z - 1/z_conv), where z_conv is the metric depth of the screen
-    plane. The depth is recovered from the same log-percentile transform that
-    built d, so relief and smoothing carry through. The calibrated pipeline
-    skips range expansion and passes an explicit screen distance to
-    _disparity_shift, so this wrapper is only for callers that know the
-    normalized convergence.
-    """
-    z = _z_from_normalized(d, depth_lo, depth_hi)
-    screen = math.exp(-(float(depth_lo) + convergence * float(depth_hi - depth_lo)))
-    return _disparity_shift(z, screen, focal_px, baseline_mm, max_depth_m, span)
-
-
 def synthesize_stereo(
     image: torch.Tensor,
     depth: torch.Tensor,
@@ -692,12 +534,7 @@ def synthesize_stereo(
     normal: torch.Tensor | None = None,
     depth_processing: bool = True,
     range_expand: bool = True,
-    focal_px: float | None = None,
-    baseline_mm: float = 0.0,
     alpha: torch.Tensor | None = None,
-    screen_distance_m: float = 0.0,
-    virtual_near_m: float = VIRTUAL_NEAR_M,
-    virtual_far_m: float = VIRTUAL_FAR_M,
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Warp one view into rectified left/right images from metric depth.
 
@@ -714,10 +551,7 @@ def synthesize_stereo(
         compressed beyond the band (slope < 1); the range is then re-centered
         on the subject
       - per-pixel shift = eye * 0.5 * strength * (d - convergence), solved
-        occlusion-aware (nearest-depth crossing wins); with a focal length and
-        a stereo baseline the shift comes from f*B*(1/z - 1/D); without a
-        focal length a chosen virtual range supplies z (self-consistent, the
-        world scale is a choice)
+        occlusion-aware (nearest-depth crossing wins)
 
     Args:
         image: (3, H, W) float in [0, 1].
@@ -740,26 +574,13 @@ def synthesize_stereo(
             edge-adaptive-blur preparation chain (percentile normalization and
             normal fusion still apply). The normal fusion at the warp stage always applies.
         range_expand: when False, skips the range-expansion + center-bias preparation
-            (the warp uses the percentile-normalized depth directly). Ignored in
-            metric parallax mode: f*B/z needs the depth axis untouched.
-        focal_px: focal length in source-image pixels, or None. With
-            baseline_mm > 0 the per-eye shift is derived from the physical
-            stereo geometry instead of `strength`; `strength` is ignored.
-        baseline_mm: physical interocular distance in millimeters. 0 = off
-            (strength-based relative parallax).
+            (the warp uses the percentile-normalized depth directly).
         alpha: optional (H, W) alpha channel. It is warped with the same
             per-eye coordinates as the RGB content; the warped copies are
             returned as meta["alpha_left"] / meta["alpha_right"].
-        screen_distance_m: plane placement in meters. 0 = auto (metric: subject
-            plane clamped to 0.5-4 m; no focal: 1 m). The calibration is valid
-            when the viewer uses this distance and meta["display"]["focal_px"].
-        virtual_near_m / virtual_far_m: virtual depth range used when the
-            backend has no focal length; the subject plane maps to the screen
-            distance. Ignored by the metric route.
 
     Returns (left, right, meta) where meta carries the convergence,
-    max_depth_m, per-eye valid masks, the left/right consistency stats and the
-    display contract (meta["display"], None in the legacy relative mode).
+    max_depth_m, per-eye valid masks and the left/right consistency stats.
     """
     if max_depth_m is None:
         max_depth_m = auto_max_depth_m(depth)
@@ -770,7 +591,7 @@ def synthesize_stereo(
     z = torch.where(torch.isfinite(z), z, torch.full_like(z, max_depth_m))
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
 
-    d, depth_lo, depth_hi = _percentile_depth_and_range(z)
+    d, _, _ = _percentile_depth_and_range(z)
     if fg is not None:
         depth_relief = relief_from_depth(z, fg)
         if depth_relief is not None:
@@ -790,17 +611,9 @@ def synthesize_stereo(
 
     # Screen plane comes from the depth actually used for the warp (post
     # enhancement and smoothing), not from the raw percentile depth.
-    #
-    # Calibrated routes need an untouched depth axis: range expansion and the
-    # far-disparity knee both remap d. Skip them so the screen plane is the
-    # plane the viewer is told to use; the shift cap bounds extreme values.
-    has_focal = bool(focal_px and focal_px > 0)
-    metric = has_focal and baseline_mm > 0
-    virtual = (not has_focal) and baseline_mm > 0
-    calibrated = metric or virtual
     if convergence is None:
         convergence = _subject_median(d, fg)
-    if range_expand and not calibrated:
+    if range_expand:
         x = d - convergence                            # positive = near side
         near = torch.clamp(x, min=0.0)                 # pop-out side
         mid = torch.clamp(x, max=0.0)                  # protected mid-distance (slope 1)
@@ -817,52 +630,9 @@ def synthesize_stereo(
         else:
             center_bias = float(shaped_depth.mean()) - convergence
         d = shaped_depth - center_bias
-    if not calibrated:
-        d = _compress_far_disparity(d, convergence)
+    d = _compress_far_disparity(d, convergence)
     edgeW = _edge_fade(image.shape[-1], device)
 
-    display = None
-    shift_px = None
-    if calibrated:
-        span = min(image.shape[-2], image.shape[-1])
-        if metric:
-            # The subject plane is a real metric depth; auto D keeps it inside a
-            # comfortable range, a manual D wins up to the wider manual bounds.
-            z_conv = math.exp(-(float(depth_lo) + convergence * float(depth_hi - depth_lo)))
-            z_conv = min(max(z_conv, MIN_DEPTH_M), max_depth_m)
-            if screen_distance_m and screen_distance_m > 0:
-                screen_m = min(max(float(screen_distance_m), SCREEN_DISTANCE_MIN_M),
-                               SCREEN_DISTANCE_MAX_M)
-            else:
-                screen_m = min(max(z_conv, SCREEN_DISTANCE_AUTO_MIN_M),
-                               SCREEN_DISTANCE_AUTO_MAX_M)
-            z_eff = _z_from_normalized(d, depth_lo, depth_hi)
-            screen_focal = float(focal_px)
-            # Report the normalized depth of the actual screen plane.
-            convergence = _normalized_from_z(screen_m, depth_lo, depth_hi)
-            route = "metric"
-        else:
-            screen_m = float(screen_distance_m) if (screen_distance_m and screen_distance_m > 0) \
-                else VIRTUAL_SCREEN_DISTANCE_M
-            screen_m = min(max(screen_m, SCREEN_DISTANCE_MIN_M), SCREEN_DISTANCE_MAX_M)
-            z_eff = _virtual_depth(d, convergence, screen_m, virtual_near_m, virtual_far_m)
-            screen_focal = _viewer_default_focal(d.shape[0], d.shape[1])
-            route = "virtual_metric"
-        shift_px = _disparity_shift(z_eff, screen_m, screen_focal, baseline_mm,
-                                    max_depth_m if metric else max(max_depth_m, float(virtual_far_m)),
-                                    span)
-        display = {
-            "route": route,
-            "distance_m": screen_m,
-            "focal_px": screen_focal,
-            "width": int(d.shape[1]),
-            "height": int(d.shape[0]),
-            "baseline_mm": float(baseline_mm),
-        }
-        display["fov_h_deg"] = math.degrees(
-            2.0 * math.atan(display["width"] / (2.0 * screen_focal)))
-        display["fov_v_deg"] = math.degrees(
-            2.0 * math.atan(display["height"] / (2.0 * screen_focal)))
     aux = None
     if alpha is not None:
         aux = alpha.to(device, dtype=torch.float32)
@@ -871,8 +641,7 @@ def synthesize_stereo(
                                 mode="bilinear", align_corners=False)[0, 0]
         aux = aux.clamp(0.0, 1.0).reshape(1, *d.shape)
     left, right, masks = _warp_eyes(image, d, strength, convergence, edgeW,
-                                    edge_map=edge_map, shift_px=shift_px,
-                                    aux=aux)
+                                    edge_map=edge_map, aux=aux)
     # Left/right consistency: where both eyes found a crossing, compare the
     # two picked source depths. Pixels where only one eye found one are the
     # silhouette-sliver exposure band and are counted as gaps, not mismatch.
@@ -894,18 +663,6 @@ def synthesize_stereo(
         "right_depth": masks["right_depth"],
         "disocclusion": hole,
         "final_depth": d,
-        "parallax": {
-            "mode": "metric" if metric else ("virtual_metric" if virtual else "relative"),
-            "focal_px": float(focal_px) if has_focal else None,
-            "baseline_mm": float(baseline_mm),
-            "max_shift_px": float(shift_px.abs().max()) if shift_px is not None else None,
-            "range_expand_skipped": bool(calibrated and range_expand),
-            "virtual_near_m": float(virtual_near_m) if virtual else None,
-            "virtual_far_m": float(virtual_far_m) if virtual else None,
-            "jump_tol_px": masks.get("jump_tol_px"),
-            "jump_tol_relaxed": masks.get("jump_tol_relaxed", False),
-        },
-        "display": display,
         "consistency": {
             "mean": consistency_mean,
             "bad_pct": consistency_bad_pct,

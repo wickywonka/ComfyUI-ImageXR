@@ -7,7 +7,6 @@ import os
 import sys
 import unittest
 import importlib.util
-import math
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -337,130 +336,6 @@ class MetricParallaxTest(unittest.TestCase):
         inside = (d > 0.001) & (d < 0.999)
         self.assertTrue(torch.allclose(back[inside], z[inside], atol=1e-3))
 
-    def test_shift_zero_at_convergence(self):
-        d = torch.tensor([0.3, 0.5, 0.8])
-        shift = stereo._metric_shift(
-            d, torch.tensor(0.0), torch.tensor(2.0),
-            convergence=0.5, focal_px=1000.0, baseline_mm=63.5,
-            max_depth_m=100.0, span=1000,
-        )
-        self.assertLess(float(shift[0]), 0.0)
-        self.assertAlmostEqual(float(shift[1]), 0.0, places=6)
-        self.assertGreater(float(shift[2]), 0.0)
-
-    def test_shift_is_capped(self):
-        shift = stereo._metric_shift(
-            torch.tensor([1.0]), torch.tensor(0.0), torch.tensor(10.0),
-            convergence=0.0, focal_px=1000.0, baseline_mm=63.5,
-            max_depth_m=100.0, span=1000,
-        )
-        self.assertAlmostEqual(float(shift[0]),
-                               stereo.METRIC_MAX_SHIFT_FRAC * 1000, places=4)
-
-    def test_mode_switch_and_meta(self):
-        torch.manual_seed(6)
-        h, w = 48, 64
-        z = torch.full((h, w), 4.0)
-        z[:, :32] = 1.0
-        image = torch.rand(3, h, w)
-
-        _, _, rel = stereo.synthesize_stereo(image, z, strength=0.006)
-        self.assertEqual(rel["parallax"]["mode"], "relative")
-        self.assertIsNone(rel["parallax"]["max_shift_px"])
-
-        left, right, met = stereo.synthesize_stereo(
-            image, z, strength=0.006, focal_px=100.0, baseline_mm=63.5)
-        self.assertEqual(met["parallax"]["mode"], "metric")
-        self.assertAlmostEqual(met["parallax"]["focal_px"], 100.0)
-        self.assertIsNotNone(met["parallax"]["max_shift_px"])
-        self.assertFalse(torch.equal(left, right))
-
-    def test_zero_baseline_keeps_relative(self):
-        torch.manual_seed(7)
-        z = torch.rand(32, 48) * 5.0 + 0.5
-        image = torch.rand(3, 32, 48)
-        _, _, meta = stereo.synthesize_stereo(
-            image, z, strength=0.006, focal_px=800.0, baseline_mm=0.0)
-        self.assertEqual(meta["parallax"]["mode"], "relative")
-
-    def test_metric_ignores_range_expand(self):
-        torch.manual_seed(8)
-        h, w = 48, 64
-        z = torch.full((h, w), 5.0)
-        z[:, 32:] = 1.0
-        image = torch.rand(3, h, w)
-        _, _, on = stereo.synthesize_stereo(
-            image, z, strength=0.006, focal_px=100.0, baseline_mm=63.5,
-            range_expand=True)
-        _, _, off = stereo.synthesize_stereo(
-            image, z, strength=0.006, focal_px=100.0, baseline_mm=63.5,
-            range_expand=False)
-        self.assertTrue(on["parallax"]["range_expand_skipped"])
-        self.assertFalse(off["parallax"]["range_expand_skipped"])
-        self.assertTrue(torch.equal(on["final_depth"], off["final_depth"]))
-        # The depth axis stays inside the normalized range (no expansion).
-        self.assertGreaterEqual(float(on["final_depth"].min()), -1e-5)
-        self.assertLessEqual(float(on["final_depth"].max()), 1.0 + 1e-5)
-
-        # Relative mode still applies the expansion.
-        _, _, rel_on = stereo.synthesize_stereo(
-            image, z, strength=0.006, range_expand=True)
-        _, _, rel_off = stereo.synthesize_stereo(
-            image, z, strength=0.006, range_expand=False)
-        self.assertFalse(torch.equal(rel_on["final_depth"], rel_off["final_depth"]))
-
-    def test_metric_uniform_depth_no_shift(self):
-        torch.manual_seed(9)
-        z = torch.full((32, 48), 2.0)
-        image = torch.rand(3, 32, 48)
-        left, right, meta = stereo.synthesize_stereo(
-            image, z, focal_px=100.0, baseline_mm=63.5, range_expand=True)
-        self.assertAlmostEqual(meta["parallax"]["max_shift_px"], 0.0, places=6)
-        self.assertTrue(torch.equal(left, right))
-
-    def test_metric_display_contract_auto(self):
-        torch.manual_seed(13)
-        z = torch.full((32, 48), 2.0)
-        image = torch.rand(3, 32, 48)
-        _, _, meta = stereo.synthesize_stereo(
-            image, z, focal_px=100.0, baseline_mm=63.5)
-        self.assertEqual(meta["parallax"]["mode"], "metric")
-        self.assertAlmostEqual(meta["display"]["distance_m"], 2.0, places=5)
-        self.assertAlmostEqual(meta["display"]["focal_px"], 100.0)
-        self.assertAlmostEqual(meta["display"]["fov_h_deg"],
-                               math.degrees(2 * math.atan(48 / 200.0)), places=4)
-        self.assertAlmostEqual(meta["display"]["fov_v_deg"],
-                               math.degrees(2 * math.atan(32 / 200.0)), places=4)
-
-    def test_metric_auto_distance_clamped(self):
-        torch.manual_seed(14)
-        z = torch.full((32, 48), 20.0)
-        image = torch.rand(3, 32, 48)
-        _, _, meta = stereo.synthesize_stereo(
-            image, z, focal_px=100.0, baseline_mm=63.5)
-        self.assertAlmostEqual(meta["display"]["distance_m"],
-                               stereo.SCREEN_DISTANCE_AUTO_MAX_M, places=5)
-
-    def test_metric_manual_distance(self):
-        torch.manual_seed(15)
-        z = torch.full((32, 48), 2.0)
-        image = torch.rand(3, 32, 48)
-        _, _, meta = stereo.synthesize_stereo(
-            image, z, focal_px=100.0, baseline_mm=63.5, screen_distance_m=1.0)
-        self.assertAlmostEqual(meta["display"]["distance_m"], 1.0)
-        # Uniform depth: every pixel sits at 2 m, the plane at 1 m, so the whole
-        # image gets one constant (non-zero) shift.
-        self.assertGreater(float(meta["parallax"]["max_shift_px"]), 0.0)
-
-    def test_legacy_has_no_display_contract(self):
-        torch.manual_seed(16)
-        z = 1.0 + 8.0 * torch.rand(32, 48)
-        image = torch.rand(3, 32, 48)
-        _, _, meta = stereo.synthesize_stereo(image, z)
-        self.assertIsNone(meta["display"])
-        self.assertEqual(meta["parallax"]["mode"], "relative")
-
-
 class HoleFillTest(unittest.TestCase):
     def test_farther_side_wins(self):
         warped = torch.zeros(3, 1, 6)
@@ -548,87 +423,6 @@ class AlphaWarpTest(unittest.TestCase):
         image, z, _ = self._scene()
         _, _, meta = stereo.synthesize_stereo(image, z, strength=0.01)
         self.assertNotIn("alpha_left", meta)
-
-
-class VirtualRouteTest(unittest.TestCase):
-    def test_virtual_depth_endpoints(self):
-        d = torch.tensor([0.0, 0.5, 1.0])
-        z = stereo._virtual_depth(d, convergence=0.5, screen_m=1.0,
-                                  near_m=0.3, far_m=10.0)
-        self.assertAlmostEqual(float(z[1]), 1.0, places=5)
-        self.assertAlmostEqual(float(z[2]), 0.3, places=5)
-        self.assertAlmostEqual(float(z[0]), 10.0, places=5)
-
-    def test_virtual_depth_monotonic(self):
-        d = torch.linspace(0.0, 1.0, 101)
-        z = stereo._virtual_depth(d, 0.6, 1.0, 0.3, 10.0)
-        self.assertTrue(bool((z[1:] <= z[:-1] + 1e-6).all()))
-
-    def test_viewer_focal_matches_default_frame(self):
-        # Portrait: 1.13 m high at 1 m -> f = H / 1.13.
-        self.assertAlmostEqual(stereo._viewer_default_focal(1000, 750), 1000 / 1.13, places=5)
-        # 16:9 landscape: width capped at 1.6 m -> screen height 0.9 m -> f = H / 0.9.
-        self.assertAlmostEqual(stereo._viewer_default_focal(900, 1600), 1000.0, places=5)
-
-    def test_route_b_meta(self):
-        torch.manual_seed(10)
-        h, w = 48, 64
-        z = torch.full((h, w), 5.0)
-        z[:, 32:] = 1.0
-        image = torch.rand(3, h, w)
-        _, _, meta = stereo.synthesize_stereo(
-            image, z, baseline_mm=63.5, focal_px=None,
-            screen_distance_m=1.0, virtual_near_m=0.3, virtual_far_m=10.0)
-        self.assertEqual(meta["parallax"]["mode"], "virtual_metric")
-        self.assertIsNotNone(meta["display"])
-        self.assertAlmostEqual(meta["display"]["distance_m"], 1.0)
-        self.assertGreater(meta["display"]["focal_px"], 0.0)
-        self.assertIsNone(meta["parallax"]["focal_px"])
-        self.assertTrue(meta["parallax"]["range_expand_skipped"])
-        self.assertGreater(float(meta["parallax"]["max_shift_px"]), 0.0)
-        # No-focal route mirrors the viewer's default frame: 1.13 m high at 1 m.
-        self.assertAlmostEqual(meta["display"]["fov_v_deg"],
-                               math.degrees(2 * math.atan(1.13 / 2.0)), places=2)
-
-    def test_route_b_manual_screen_distance(self):
-        torch.manual_seed(12)
-        z = 1.0 + 8.0 * torch.rand(32, 48)
-        image = torch.rand(3, 32, 48)
-        _, _, near = stereo.synthesize_stereo(
-            image, z, baseline_mm=63.5, screen_distance_m=1.0)
-        _, _, far = stereo.synthesize_stereo(
-            image, z, baseline_mm=63.5, screen_distance_m=2.0)
-        self.assertAlmostEqual(near["display"]["distance_m"], 1.0)
-        self.assertAlmostEqual(far["display"]["distance_m"], 2.0)
-        self.assertNotEqual(near["parallax"]["max_shift_px"],
-                            far["parallax"]["max_shift_px"])
-
-
-class JumpToleranceTest(unittest.TestCase):
-    def test_floor_and_ceiling(self):
-        self.assertAlmostEqual(stereo._jump_tolerance(0.0), stereo.ROOT_JUMP_MIN_PX)
-        self.assertAlmostEqual(stereo._jump_tolerance(4.0), stereo.ROOT_JUMP_MIN_PX)
-        self.assertAlmostEqual(stereo._jump_tolerance(20.0), 5.0)
-        self.assertAlmostEqual(stereo._jump_tolerance(1000.0), stereo.ROOT_JUMP_MAX_PX)
-
-    def test_meta_reports_tolerance(self):
-        torch.manual_seed(17)
-        z = 1.0 + 8.0 * torch.rand(32, 48)
-        image = torch.rand(3, 32, 48)
-        _, _, meta = stereo.synthesize_stereo(image, z, strength=0.006)
-        tol = meta["parallax"]["jump_tol_px"]
-        self.assertGreaterEqual(tol, stereo.ROOT_JUMP_MIN_PX)
-        self.assertLessEqual(tol, stereo.ROOT_JUMP_MAX_PX)
-        self.assertIn("jump_tol_relaxed", meta["parallax"])
-
-    def test_noise_budget_caps_holes(self):
-        torch.manual_seed(18)
-        z = 1.0 + 8.0 * torch.rand(384, 512)
-        image = torch.rand(3, 384, 512)
-        _, _, meta = stereo.synthesize_stereo(
-            image, z, strength=0.03, depth_processing=False)
-        self.assertTrue(meta["parallax"]["jump_tol_relaxed"])
-        self.assertLess(meta["consistency"]["hole_pct"], 20.0)
 
 
 class WarpBlockBudgetTest(unittest.TestCase):
@@ -726,7 +520,6 @@ class LargeFrameSmokeTest(unittest.TestCase):
         self.assertEqual(tuple(left.shape), (3, h, w))
         self.assertEqual(tuple(right.shape), (3, h, w))
         self.assertTrue(torch.isfinite(left).all())
-        self.assertIn("jump_tol_px", meta["parallax"])
 
 
 if __name__ == "__main__":

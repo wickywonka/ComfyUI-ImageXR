@@ -20,10 +20,6 @@
  *   material.onBeforeRender 收到的 camera 就是当前 view 相机，据此换纹理。
  * - 屏幕边缘做软淡出（shader 世界空间圆角矩形 fade，透视与非透视模式都开）：边缘透明渐变，
  *   让图片内容融入背景而非矩形卡片；淡出宽度为世界空间常量，不随缩放变化。
- * - 立体节点可附带 geometry.json 显示契约：平面按 W*D/f 设置，摇杆改为等比推拉
- *   （距离与尺寸同比缩放，角尺寸和解码深度不变）；没有契约时保持旧的固定屏幕尺寸。
- *   左上角显示 route / D / f / 图像 FOV，首帧后补上头显 IPD/FOV；IPD 与基线差
- *   超过 5 mm 时控制台告警并在状态牌上标记。
  * - 每个手柄一条激光射线延伸到按钮墙面，端点带圆点光标；射线打中任一按钮
  *   时光标与射线变红。注视点按（gaze）模式只显示中心圆点。
  * - 两个按钮：白色 PNG 图标（左：眼睛 = 切换透视；右：叉 = 退出 VR）。横图放屏幕下方，竖图放图片上方。
@@ -90,7 +86,7 @@ export function closeActiveXR() {
  * @param {Function} [opts.onEnd] 会话结束回调
  * @returns {Promise<{close: () => Promise<void>}>}
  */
-export async function enterImageXR({ left, right, geometry, distance = 1.0, passthrough = false, onEnd }) {
+export async function enterImageXR({ left, right, distance = 1.0, passthrough = false, onEnd }) {
   await loadAppLocale();
   if (active) await active.close();
   if (!("xr" in navigator)) throw new Error(pick("此浏览器不支持 WebXR", "This browser does not support WebXR"));
@@ -106,21 +102,6 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
 
   const [texL, texR] = await Promise.all([loadTexture(left), loadTexture(right)]);
 
-  // Display contract saved next to the eye images by ImageXR_VR_Viewer.
-  // When present, the plane is sized as W*D/f so the baked disparity decodes
-  // at the intended scale; without it the old fixed frame is used.
-  let contract = null;
-  if (geometry) {
-    try {
-      const resp = await fetch(geometry, { cache: "no-store" });
-      if (resp.ok) contract = await resp.json();
-    } catch (e) {
-      console.warn("[ImageXR] geometry unavailable:", e);
-    }
-  }
-  const calibrated = !!(contract && contract.focal_px > 0 && contract.distance_m > 0);
-  const baseDistance = calibrated ? contract.distance_m : distance;
-
   const btnIconUrl = (name) => new URL(`icons/${name}`, import.meta.url).href;
   const [eyeTex, closeTex, discTex] = await Promise.all([
     loadTexture(btnIconUrl("eye.png")),
@@ -129,33 +110,12 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
   ]);
   const aspect = texL.image.width / texL.image.height;
   const isPortrait = aspect < 1;
-  let screenH, screenW;
-  if (calibrated) {
-    // Pinhole display geometry: the image subtends the angle it was
-    // synthesized for, so the plane must be W*D/f by H*D/f.
-    screenW = texL.image.width * baseDistance / contract.focal_px;
-    screenH = texL.image.height * baseDistance / contract.focal_px;
-  } else {
-    screenH = FRAME_H_M;
-    screenW = screenH * aspect;
-    if (!isPortrait && screenW > LANDSCAPE_MAX_W_M) {
-      screenW = LANDSCAPE_MAX_W_M;
-      screenH = screenW / aspect;
-    }
+  let screenH = FRAME_H_M;
+  let screenW = screenH * aspect;
+  if (!isPortrait && screenW > LANDSCAPE_MAX_W_M) {
+    screenW = LANDSCAPE_MAX_W_M;
+    screenH = screenW / aspect;
   }
-
-  // Image angular size is fixed by focal and pixel size; the plane distance
-  // cancels out because screenW/H scale with it. Prefer the contract value so
-  // the node and the viewer cannot drift apart.
-  const imageFovH = contract?.fov_h_deg ??
-    (2 * Math.atan(screenW / (2 * baseDistance)) * 180 / Math.PI);
-  const imageFovV = contract?.fov_v_deg ??
-    (2 * Math.atan(screenH / (2 * baseDistance)) * 180 / Math.PI);
-  console.log(
-    `[ImageXR] image FOV ${imageFovH.toFixed(1)}° x ${imageFovV.toFixed(1)}°`
-    + ` · plane ${baseDistance.toFixed(2)}m`
-    + (contract?.focal_px ? ` · f ${contract.focal_px.toFixed(1)}px` : " · legacy")
-  );
 
   // 透视（immersive-ar）要求 canvas 透明且可见（display:none 会让 Quest 浏览器
   // 不合成 passthrough 层）。XR 期间头显显示的是 XR 层而非页面，透明 canvas 无副作用。
@@ -276,27 +236,6 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
   screen.position.set(0, 0, 0);
   screenGroup.add(screen);
 
-  // Calibration status at the top-left of the image: plane/focal/FOV first,
-  // then the headset IPD/FOV once the first XR frame has updated the eyes.
-  let statusLabel = null;
-  const statusLines = [];
-  if (calibrated) {
-    const labelW = Math.min(screenW * 0.7, 1.0);
-    const labelH = labelW * 0.5;
-    statusLabel = makeStatusLabel(labelW, labelH);
-    statusLabel.mesh.position.set(
-      -screenW / 2 + labelW / 2 + 0.02,
-      screenH / 2 - labelH / 2 - 0.02,
-      0.01,
-    );
-    screenGroup.add(statusLabel.mesh);
-    statusLines.push(`route ${contract.route ?? "calibrated"}`);
-    statusLines.push(`plane ${baseDistance.toFixed(2)}m · f ${contract.focal_px.toFixed(0)}px`);
-    statusLines.push(`image ${imageFovH.toFixed(1)}° x ${imageFovV.toFixed(1)}°`);
-    statusLines.push(`baseline ${Number(contract.baseline_mm ?? 0).toFixed(1)}mm`);
-    statusLabel.setLines(statusLines);
-  }
-
   // 右下角缩放把手：扳机键（buttons[0] = trigger）按住 + 指向右下角 → 以图片中心为轴缩放整张图片。
   // 把手为白色发光点，中心略微外偏贴近右下角（发光由中心亮向边缘暗渐变）。
   const dotTex = makeGlowDotTexture();
@@ -377,7 +316,7 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
 
   const state = {
     session, renderer, scene, canvas, texL, texR,
-    distance: baseDistance, arSupported,
+    distance, arSupported,
     passthrough,
     worldAnchor: null,
     running: true, onEnd,
@@ -425,67 +364,13 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
 
   const refSpace = () => renderer.xr.getReferenceSpace();
 
-  // One-shot headset metrics: IPD from the per-eye camera positions, FOV from
-  // the per-eye projection matrix. Logged and shown on the status label.
-  const reportXrMetrics = () => {
-    const xrCam = renderer.xr.getCamera();
-    const eyes = xrCam.cameras || [];
-    let ipdMm = 0;
-    if (eyes.length >= 2) {
-      const a = new THREE.Vector3();
-      const b = new THREE.Vector3();
-      eyes[0].getWorldPosition(a);
-      eyes[1].getWorldPosition(b);
-      ipdMm = a.distanceTo(b) * 1000;
-    }
-    let headsetFovH = 0;
-    let headsetFovV = 0;
-    if (eyes.length >= 1) {
-      const p = eyes[0].projectionMatrix.elements;
-      if (p[0] > 1e-6 && p[5] > 1e-6) {
-        const l = (p[8] - 1) / p[0];
-        const r = (p[8] + 1) / p[0];
-        const bottom = (p[9] - 1) / p[5];
-        const top = (p[9] + 1) / p[5];
-        headsetFovH = (Math.atan(r) - Math.atan(l)) * 180 / Math.PI;
-        headsetFovV = (Math.atan(top) - Math.atan(bottom)) * 180 / Math.PI;
-      }
-    }
-    const baselineMm = Number(contract?.baseline_mm ?? 0);
-    const mismatch = baselineMm > 0 && ipdMm > 0 ? Math.abs(ipdMm - baselineMm) : 0;
-    console.log(
-      `[ImageXR] ipd ${ipdMm > 0 ? ipdMm.toFixed(1) : "n/a"}mm`
-      + ` · headset FOV ${headsetFovH.toFixed(1)}° x ${headsetFovV.toFixed(1)}°`
-    );
-    if (mismatch > 5) {
-      console.warn(
-        `[ImageXR] headset IPD ${ipdMm.toFixed(1)}mm differs from synthesis baseline `
-        + `${baselineMm.toFixed(1)}mm; depth scale is off by ${(ipdMm / baselineMm).toFixed(3)}x. `
-        + `Re-synthesize with stereo_baseline_mm set to the headset IPD.`
-      );
-    }
-    if (statusLabel) {
-      statusLines.push(ipdMm > 0
-        ? `ipd ${ipdMm.toFixed(1)}mm${mismatch > 5 ? " (baseline mismatch)" : ""}`
-        : "ipd n/a");
-      if (headsetFovH > 0) {
-        statusLines.push(`headset ${headsetFovH.toFixed(1)}° x ${headsetFovV.toFixed(1)}°`);
-      }
-      statusLabel.setLines(statusLines);
-    }
-  };
-
   let lastTime = null;
-  let metricsChecked = false;
   let moveOffset = 0;   // + 表示朝头部方向前进（距离变近）
   let smoothStick = 0;
   let dragX = 0, dragY = 0;   // 屏幕在空间中的 x/y 偏移（抓握拖动产生）
   let panDragging = false;    // 抓握平移拖动进行中
   let dragAnchor = null;      // 抓点相对屏幕中心的 (x, y)
   let screenScale = 1.0;      // 右下角抓点缩放倍率（1.0 = 默认）
-  let dolly = 1.0;            // 标定模式：距离与尺寸的同比倍率
-  const dollyMin = calibrated ? Math.max(0.2 / baseDistance, 0.3) : 0.3;
-  const dollyMax = calibrated ? Math.min(10.0 / baseDistance, 3.0) : 2.5;
   let resizeCorner = null;    // 扳机缩放命中的右下角点（空 = 未缩放）
   let hoverCornerIdx = -1;
   const exitLatch = [false, false];
@@ -549,46 +434,29 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
     const dt = lastTime === null ? 0.016 : Math.min((time - lastTime) / 1000, 0.1);
     lastTime = time;
     smoothStick += (stick - smoothStick) * Math.min(1, dt * 8);
-    if (calibrated) {
-      // Geometry-preserving dolly: distance and plane size scale together,
-      // so the angular size and the decoded depth stay unchanged.
-      dolly = THREE.MathUtils.clamp(
-        dolly + smoothStick * MOVE_SPEED * dt / baseDistance, dollyMin, dollyMax);
-    } else {
-      const minOffset = distance - MOVE_MAX_M;
-      const maxOffset = distance - MOVE_MIN_M;
-      moveOffset = THREE.MathUtils.clamp(moveOffset + smoothStick * MOVE_SPEED * dt, minOffset, maxOffset);
-    }
+    const minOffset = distance - MOVE_MAX_M;
+    const maxOffset = distance - MOVE_MIN_M;
+    moveOffset = THREE.MathUtils.clamp(moveOffset + smoothStick * MOVE_SPEED * dt, minOffset, maxOffset);
 
     // 记录首帧头位高度（参考空间坐标下），无锚点时用于横图头显高度定位
     if (headY0 === null) headY0 = renderer.xr.getCamera().position.y;
 
     // 创建/查询世界锚点（AR 模式 + 设备支持锚点时）：屏幕按锚点位置放置
-    maybeCreateAnchor(frame, baseDistance);
+    maybeCreateAnchor(frame, distance);
     const anchor = anchorPos(frame);
     const gx = anchor ? anchor.x : 0;
     const gy = anchor ? anchor.y : headY0;
-    const viewScale = calibrated ? dolly : screenScale;
-    const curD = calibrated ? baseDistance * dolly : distance;
-    const curW = screenW * viewScale;
-    const curH = screenH * viewScale;
+    const curW = screenW * screenScale;
+    const curH = screenH * screenScale;
     // 横图：图片 1/4 处（从顶往下）对齐头显高度，屏幕组整体下移 screenH/4；
     // 竖图（仅 local-floor，地面即 y=0）：图片底边对齐地面，屏幕中心位于 screenH/2。
-    const groupH = calibrated ? curH : screenH;
-    const groupY = (isPortrait && refSpaceType === "local-floor") ? groupH / 2 : gy - groupH / 4;
-    const baseZ = anchor ? anchor.z : -baseDistance;
-    const planeZ = calibrated ? baseZ + (baseDistance - curD) : baseZ + moveOffset;
+    const groupY = (isPortrait && refSpaceType === "local-floor") ? screenH / 2 : gy - screenH / 4;
+    const baseZ = anchor ? anchor.z : -distance;
+    const planeZ = baseZ + moveOffset;
 
-    if (calibrated) {
-      // Scale the whole group so buttons/handles keep their relative layout.
-      screen.scale.set(1, 1, 1);
-      screenGroup.scale.setScalar(dolly);
-      screenFade.value = dolly;
-    } else {
-      screen.scale.set(screenScale, screenScale, 1);
-      screenGroup.scale.setScalar(1);
-      screenFade.value = screenScale;
-    }
+    screen.scale.set(screenScale, screenScale, 1);
+    screenGroup.scale.setScalar(1);
+    screenFade.value = screenScale;
     hoverCornerIdx = -1;
 
     // B/Y（xr-standard buttons[5]，右手 B / 左手 Y）按下即退出；沿边沿触发防连发。
@@ -643,9 +511,8 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
       if (triggerOn) triggerActive = true;
 
       // 扳机键（buttons[0] = trigger）：命中右下角时按**屏幕中心**轴缩放图片
-      // （图片中心固定，四周向外或向内变化）。标定模式下缩放会破坏几何，
-      // 因此只保留摇杆的等比推拉。
-      if (!calibrated && triggerOn && hitPoint) {
+      // （图片中心固定，四周向外或向内变化）。
+      if (triggerOn && hitPoint) {
         const localX = hitPoint.x - (dragX + gx);
         const localY = hitPoint.y - (dragY + groupY);
         if (!resizeCorner) {
@@ -684,7 +551,7 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
       }
 
       // 右下角悬停高亮（光标变红 + 发光点变红变大）
-      if (!calibrated && hitPoint) {
+      if (hitPoint) {
         const localX2 = hitPoint.x - (dragX + gx);
         const localY2 = hitPoint.y - (dragY + groupY);
         for (let i = 0; i < CORNERS.length; i++) {
@@ -695,11 +562,10 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
       }
 
       // 射线延伸到屏幕平面，打中按钮变红
-      const btnScale = calibrated ? dolly : 1.0;
-      const hitToggle = !!hitPoint && Math.abs(hitPoint.x - (dragX + gx + toggleX * btnScale)) < BTN.w / 2 * 1.25 * btnScale &&
-                        Math.abs(hitPoint.y - (dragY + groupY + btnY * btnScale)) < BTN.h / 2 * 1.6 * btnScale;
-      const hitExit = !!hitPoint && Math.abs(hitPoint.x - (dragX + gx + exitX * btnScale)) < BTN.w / 2 * 1.25 * btnScale &&
-                      Math.abs(hitPoint.y - (dragY + groupY + btnY * btnScale)) < BTN.h / 2 * 1.6 * btnScale;
+      const hitToggle = !!hitPoint && Math.abs(hitPoint.x - (dragX + gx + toggleX)) < BTN.w / 2 * 1.25 &&
+                        Math.abs(hitPoint.y - (dragY + groupY + btnY)) < BTN.h / 2 * 1.6;
+      const hitExit = !!hitPoint && Math.abs(hitPoint.x - (dragX + gx + exitX)) < BTN.w / 2 * 1.25 &&
+                      Math.abs(hitPoint.y - (dragY + groupY + btnY)) < BTN.h / 2 * 1.6;
       toggleHover = toggleHover || hitToggle;
       exitHover = exitHover || hitExit;
       if (hitPoint === null) {
@@ -723,14 +589,13 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
       pendingSelect = null;
       const selHit = screenHit(sel);
       if (selHit) {
-        const btnScale = calibrated ? dolly : 1.0;
-        if (Math.abs(selHit.x - (dragX + gx + toggleX * btnScale)) < BTN.w / 2 * 1.25 * btnScale &&
-            Math.abs(selHit.y - (dragY + groupY + btnY * btnScale)) < BTN.h / 2 * 1.6 * btnScale) {
+        if (Math.abs(selHit.x - (dragX + gx + toggleX)) < BTN.w / 2 * 1.25 &&
+            Math.abs(selHit.y - (dragY + groupY + btnY)) < BTN.h / 2 * 1.6) {
           togglePassthrough();
           return;
         }
-        if (Math.abs(selHit.x - (dragX + gx + exitX * btnScale)) < BTN.w / 2 * 1.25 * btnScale &&
-            Math.abs(selHit.y - (dragY + groupY + btnY * btnScale)) < BTN.h / 2 * 1.6 * btnScale) {
+        if (Math.abs(selHit.x - (dragX + gx + exitX)) < BTN.w / 2 * 1.25 &&
+            Math.abs(selHit.y - (dragY + groupY + btnY)) < BTN.h / 2 * 1.6) {
           session.end().catch(() => {});
           return;
         }
@@ -759,7 +624,7 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
     // 点中心以右下角为基点外偏一小段，始终贴近右下角边缘（高亮放大后向外扩散，不遮挡图片）。
     for (let i = 0; i < cornerHandles.length; i++) {
       const h = cornerHandles[i];
-      const active = !calibrated && i === hoverCornerIdx;
+      const active = i === hoverCornerIdx;
       const s = active ? 1.6 : 1.0;   // 点大小固定，不随图片缩放变化（悬停时 1.6 倍）
       h.mesh.visible = active;
       h.mesh.material.color.setHex(0xffffff);   // 抓点始终白色
@@ -780,11 +645,6 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
     }
 
     renderer.render(scene, camera);
-
-    if (!metricsChecked && renderer.xr.isPresenting) {
-      metricsChecked = true;
-      reportXrMetrics();
-    }
   });
 
   return { close: () => session.end().catch(() => {}) };
@@ -797,33 +657,6 @@ export async function enterImageXR({ left, right, geometry, distance = 1.0, pass
 
 export function isImageXRActive() {
   return active !== null && active.running;
-}
-
-function makeStatusLabel(widthM, heightM) {
-  const canvas = document.createElement("canvas");
-  canvas.width = 640;
-  canvas.height = 320;
-  const ctx = canvas.getContext("2d");
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  const mat = new THREE.MeshBasicMaterial({
-    map: tex, transparent: true, depthWrite: false,
-  });
-  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(widthM, heightM), mat);
-  mesh.renderOrder = 20;
-  const setLines = (lines) => {
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = "rgba(0,0,0,0.6)";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = "#fff";
-    ctx.font = "22px monospace";
-    ctx.textBaseline = "top";
-    for (let i = 0; i < Math.min(lines.length, 6); i++) {
-      ctx.fillText(lines[i], 16, 14 + i * 34);
-    }
-    tex.needsUpdate = true;
-  };
-  return { mesh, setLines };
 }
 
 

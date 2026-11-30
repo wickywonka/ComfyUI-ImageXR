@@ -17,13 +17,13 @@ A ready-made workflow (depth estimation + stereo synthesis + VR viewer, with a d
 This custom node pack provides four nodes:
 
 - **ImageXR Mono To Depth**: runs depth estimation only and outputs `depth`, `focal_px` (focal length in source-image pixels, 0 when the backend has no camera head) and a colored preview. Only this step calls the depth model.
-- **ImageXR Depth To Stereo**: runs disparity synthesis only and outputs `stereo`, plus optional outputs — `disocclusion_mask` (the band behind the silhouette where neither eye could find a valid source; the stereo images fill the band from the bordering background, and the mask still marks it), `depth_preview` (the final processed depth used by the warp: hot = near, cool = far, black = invalid) and `geometry` (the display contract). Changing strength or mask re-runs only this node — it never triggers the depth model again.
+- **ImageXR Depth To Stereo**: runs disparity synthesis only and outputs `stereo`, plus optional outputs — `disocclusion_mask` (the band behind the silhouette where neither eye could find a valid source; the stereo images fill the band from the bordering background, and the mask still marks it) and `depth_preview` (the final processed depth used by the warp: hot = near, cool = far, black = invalid). Changing strength or mask re-runs only this node — it never triggers the depth model again.
 - **ImageXR Mono To Stereo**: a merged version of the two steps above, with the same outputs as the split nodes. The split nodes are recommended.
 The split path (Mono To Depth → Depth To Stereo) also forwards the normal through the new `depth_normal` DepthSocket output (ignored by other backends).
 - **MoGe normal map**: the MoGe-3 estimator also returns a per-pixel unit normal (H, W, 3) and now uses it to sharpen silhouette transitions in the warp; visible via the DepthResult normal field (ignored by other backends).
 - **range_expand toggle** (ImageXR Mono To Stereo / Depth To Stereo): turns the range-expansion + center-bias preparation (it amplifies the near side and compresses the far disparity) on/off. Default on (uses the traditional pop-out chain). Turn it off to skip that stage and feed the percentile-normalized depth (plus optional normal fusion) directly to the warp.
 - **depth_processing toggle** (ImageXR Mono To Stereo / Depth To Stereo): turns the RGB-guided bilateral + edge-adaptive-blur preparation chain on/off. Default off (percentile normalization + optional normal fusion). Turn depth_processing on if you want the full preparation chain.
-- **ImageXR VR Viewer**: the required output node. Previews the side-by-side stereo image, saves the left/right eye images to `output/imagexr/latest/`, and provides a "Web XR" button. With `geometry` connected it also saves `geometry.json`; the viewer sizes and places the plane as `W*D/f` from that contract.
+- **ImageXR VR Viewer**: the required output node. Previews the side-by-side stereo image, saves the left/right eye images to `output/imagexr/latest/`, and provides a "Web XR" button.
 
 ## Images and subject
 
@@ -36,20 +36,10 @@ When both are connected, the mask takes priority, and the output is RGB.
 ## Parameters
 
 - **model**: depth model weights. The node only lists files that actually exist in the `models/depth/` directory; no default option is provided.
-- **strength** (default 0.006): nominal disparity scale, roughly 0.004 (weak) / 0.006 (medium) / 0.009 (strong), expressed as a fraction of the shorter image dimension. Range expansion amplifies the near side, so the effective peak can exceed it. Used only when `stereo_baseline_mm = 0`.
+- **strength** (default 0.006): nominal disparity scale, roughly 0.004 (weak) / 0.006 (medium) / 0.009 (strong), expressed as a fraction of the shorter image dimension. Range expansion amplifies the near side, so the effective peak can exceed it.
 - **pixels_mp** (default 2.0, 0 means no scaling): the working resolution budget (in megapixels) for the depth estimation stage. The image is scaled to this budget before depth estimation; stereo rendering still uses the original size.
-- **stereo_baseline_mm** (default 0, off): physical interocular distance for calibrated parallax. When > 0 the per-eye shift follows f*B/z: the focal comes from Mono To Depth, or a viewer-matched virtual focal is used when the backend has none (DA3 / PXDepth). Range expansion and the far-disparity knee are skipped.
-- **screen_distance_m** (default 0 = auto): plane placement. With a focal length the subject plane is clamped to 0.5-4 m; without one it stays at 1 m. A manual value (0.2-10 m) wins and the pair is synthesized for it.
-- **virtual_near_m / virtual_far_m** (default 0.3 / 10 m): no-focal route only. The subject plane maps to the screen distance; near and far ends map logarithmically to these virtual depths.
 - **depth_processing** (default off): turns the RGB-guided bilateral + edge-adaptive-blur preparation chain on/off (skipped by default, keeping percentile normalization + optional normal fusion).
-- **range_expand** (default on): turns the range-expansion + center-bias preparation on/off (amplifies the near side and compresses the far disparity). Turn it off to feed the percentile-normalized depth (+ optional normal fusion) directly to the warp. Ignored whenever `stereo_baseline_mm` > 0: both calibrated routes need an untouched depth axis.
-
-## Static alignment and limits
-
-- The viewer places the plane from `geometry.json`: size `W*D/f` at distance `D`, so the image angular size is exactly `2*atan(W/(2f))`. The contract also carries `fov_h_deg` / `fov_v_deg`, so the node and the viewer cannot drift apart.
-- After the first XR frame, the viewer estimates the headset IPD from the per-eye camera positions and reads the headset FOV from the projection matrix. Both go to the console and to the status label at the top-left of the image.
-- If the headset IPD differs from `stereo_baseline_mm` by more than 5 mm, the console warns and the label marks `baseline mismatch`. The depth scale is off by the IPD ratio; re-synthesize with the headset IPD.
-- The geometry is correct only at the nominal pose: the plane is world-locked, so head movement does not reveal new parallax. A true walk-around view needs depth reprojection.
+- **range_expand** (default on): turns the range-expansion + center-bias preparation on/off (amplifies the near side and compresses the far disparity). Turn it off to feed the percentile-normalized depth (+ optional normal fusion) directly to the warp.
 
 ## Depth models
 

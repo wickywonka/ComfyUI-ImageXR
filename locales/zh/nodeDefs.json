@@ -70,27 +70,7 @@
       },
       "range_expand": {
         "name": "范围扩展",
-        "tooltip": "开关 range-expansion + center-bias 准备环节（近端放大、远端压缩）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。立体基线 > 0 时本项被忽略：两条标定路线都要求未改写的深度轴。"
-      },
-      "focal_px": {
-        "name": "焦距（像素）",
-        "tooltip": "来自 ImageXR Mono To Depth 的源图像焦距（像素）。0 = 未知；不连接时使用 strength 相对视差。"
-      },
-      "stereo_baseline_mm": {
-        "name": "立体基线（毫米）",
-        "tooltip": "标定视差的双目基线：0 = 关闭（strength 模式）。大于 0 时，单眼位移按 f×B/z：焦距来自 Mono To Depth，后端无焦距时使用与 viewer 匹配的虚拟焦距；strength 与 range-expand 被忽略。"
-      },
-      "screen_distance_m": {
-        "name": "屏幕距离（米）",
-        "tooltip": "标定路线的平面放置距离。0 = 自动：有焦距时主体平面夹紧在 0.5–4 m；无焦距时固定 1 m。立体图按该距离生成，VR viewer 通过 geometry 输出应用。"
-      },
-      "virtual_near_m": {
-        "name": "虚拟近端（米）",
-        "tooltip": "仅无焦距路线：最近的虚拟深度。后端提供焦距时忽略。"
-      },
-      "virtual_far_m": {
-        "name": "虚拟远端（米）",
-        "tooltip": "仅无焦距路线：最远的虚拟深度。后端提供焦距时忽略。"
+        "tooltip": "开关 range-expansion + center-bias 准备环节（近端放大、远端压缩）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。"
       }
     },
     "outputs": {
@@ -105,10 +85,6 @@
       "1": {
         "name": "遮挡掩码",
         "tooltip": "剪影背后两个眼睛都找不到有效来源的区域：1.0 = 无效。立体图会从相邻背景填充该带，掩码仅用于定位。"
-      },
-      "3": {
-        "name": "显示契约",
-        "tooltip": "平面距离、焦距和源尺寸。连接到 ImageXR VR Viewer 后，viewer 会按 W×D/f 精确设置平面大小与位置。"
       }
     },
     "mainNodeSpecific": {}
@@ -143,23 +119,7 @@
       },
       "range_expand": {
         "name": "范围扩展",
-        "tooltip": "开关 range-expansion + center-bias 准备环节（近端放大、远端压缩）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。立体基线 > 0 时本项被忽略：两条标定路线都要求未改写的深度轴。"
-      },
-      "stereo_baseline_mm": {
-        "name": "立体基线（毫米）",
-        "tooltip": "标定视差的双目基线：0 = 关闭（strength 模式）。大于 0 时，单眼位移按 f×B/z：焦距来自深度后端，后端无焦距时使用与 viewer 匹配的虚拟焦距；strength 与 range-expand 被忽略。"
-      },
-      "screen_distance_m": {
-        "name": "屏幕距离（米）",
-        "tooltip": "标定路线的平面放置距离。0 = 自动：有焦距时主体平面夹紧在 0.5–4 m；无焦距时固定 1 m。立体图按该距离生成，VR viewer 通过 geometry 输出应用。"
-      },
-      "virtual_near_m": {
-        "name": "虚拟近端（米）",
-        "tooltip": "仅无焦距路线：最近的虚拟深度。后端提供焦距时忽略。"
-      },
-      "virtual_far_m": {
-        "name": "虚拟远端（米）",
-        "tooltip": "仅无焦距路线：最远的虚拟深度。后端提供焦距时忽略。"
+        "tooltip": "开关 range-expansion + center-bias 准备环节（近端放大、远端压缩）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。"
       }
     },
     "outputs": {
@@ -170,10 +130,6 @@
       "1": {
         "name": "深度预览",
         "tooltip": "可选的彩色深度预览：热色 = 近，冷色 = 远，黑色 = 无效。"
-      },
-      "2": {
-        "name": "显示契约",
-        "tooltip": "平面距离、焦距和源尺寸。连接到 ImageXR VR Viewer 后，viewer 会按 W×D/f 精确设置平面大小与位置。"
       }
     },
     "mainNodeSpecific": {}
@@ -185,10 +141,6 @@
       "stereo": {
         "name": "立体图",
         "tooltip": "来自 ImageXR Mono To Stereo 的左右并排立体图像。"
-      },
-      "geometry": {
-        "name": "显示契约",
-        "tooltip": "来自立体节点的显示契约。连入后保存为 geometry.json，WebXR viewer 据此设置平面大小与位置。"
       }
     },
     "mainNodeSpecific": {}

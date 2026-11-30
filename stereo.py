@@ -13,15 +13,10 @@ except ImportError:
 
 MIN_DEPTH_M = 0.02
 
-# 整体推深：range 扩充与重心修正后、warp 前，把所有归一化深度值平移 -DEPTH_PUSH_BACK。
-# 收敛值 c 不变，零视差平面留在原位，内容整体相对屏幕平面后退 0.05，
-# 同时保留足够的近端 pop-out 幅度。隐藏的固定值，不暴露为节点输入。
-DEPTH_PUSH_BACK = 0.05
-
 # 总深度范围整形：以收敛平面（屏幕平面）为轴——
 # 近端（d > c）按 DEPTH_NEAR_SLOPE 放大，中距离在保护带内保持斜率 1（不拉伸），
 # 远端超出保护带后斜率降到 DEPTH_FAR_SLOPE（<1，视差幅度被压缩，避免远端过强）。
-# 屏幕平面的位置不变；随后整体重心修正并后退 DEPTH_PUSH_BACK。
+# 屏幕平面的位置不变；随后整体重心修正。
 # 隐藏常量，不暴露为节点输入。
 # 中距离保护带半径（归一化单位）：conv 以下 0.20 内 slope = 1，超出后按 DEPTH_FAR_SLOPE 压缩。
 DEPTH_EXPAND_BAND = 0.20
@@ -717,7 +712,7 @@ def synthesize_stereo(
         explicit value kept): the near side is multiplied, the mid-distance
         stays at slope 1 inside a protection band, and the far side is
         compressed beyond the band (slope < 1); the range is then re-centered
-        on the subject and pushed back by DEPTH_PUSH_BACK
+        on the subject
       - per-pixel shift = eye * 0.5 * strength * (d - convergence), solved
         occlusion-aware (nearest-depth crossing wins); with a focal length and
         a stereo baseline the shift comes from f*B*(1/z - 1/D); without a
@@ -744,7 +739,7 @@ def synthesize_stereo(
         depth_processing: when False, skips the RGB-guided bilateral /
             edge-adaptive-blur preparation chain (percentile normalization and
             normal fusion still apply). The normal fusion at the warp stage always applies.
-        range_expand: when False, skips the range-expansion + center-bias / push-back preparation
+        range_expand: when False, skips the range-expansion + center-bias preparation
             (the warp uses the percentile-normalized depth directly). Ignored in
             metric parallax mode: f*B/z needs the depth axis untouched.
         focal_px: focal length in source-image pixels, or None. With
@@ -821,7 +816,7 @@ def synthesize_stereo(
             center_bias = float(shaped_depth[subj_mask].mean()) - convergence
         else:
             center_bias = float(shaped_depth.mean()) - convergence
-        d = shaped_depth - center_bias - DEPTH_PUSH_BACK
+        d = shaped_depth - center_bias
     if not calibrated:
         d = _compress_far_disparity(d, convergence)
     edgeW = _edge_fade(image.shape[-1], device)

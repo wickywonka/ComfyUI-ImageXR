@@ -70,7 +70,7 @@
       },
       "range_expand": {
         "name": "范围扩展",
-        "tooltip": "开关 range-expansion + center-bias + push-back 准备环节（近端放大、远端压缩后整体后退）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。立体基线 > 0 时本项被忽略：两条标定路线都要求未改写的深度轴。"
+        "tooltip": "开关 range-expansion + center-bias 准备环节（近端放大、远端压缩）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。立体基线 > 0 时本项被忽略：两条标定路线都要求未改写的深度轴。"
       },
       "focal_px": {
         "name": "焦距（像素）",
@@ -143,7 +143,7 @@
       },
       "range_expand": {
         "name": "范围扩展",
-        "tooltip": "开关 range-expansion + center-bias + push-back 准备环节（近端放大、远端压缩后整体后退）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。立体基线 > 0 时本项被忽略：两条标定路线都要求未改写的深度轴。"
+        "tooltip": "开关 range-expansion + center-bias 准备环节（近端放大、远端压缩）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。立体基线 > 0 时本项被忽略：两条标定路线都要求未改写的深度轴。"
       },
       "stereo_baseline_mm": {
         "name": "立体基线（毫米）",

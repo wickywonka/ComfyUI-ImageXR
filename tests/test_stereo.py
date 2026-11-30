@@ -664,12 +664,12 @@ class RangeShapeTest(unittest.TestCase):
         fg[16:48, 16:48] = True
         return image, z, fg
 
-    def test_subject_mean_sits_behind_plane(self):
+    def test_subject_mean_sits_on_plane(self):
         image, z, fg = self._scene()
         _, _, meta = stereo.synthesize_stereo(
             image, z, strength=0.006, fg=fg, range_expand=True)
         delta = float(meta["final_depth"][fg].mean()) - meta["convergence"]
-        self.assertAlmostEqual(delta, -stereo.DEPTH_PUSH_BACK, delta=0.03)
+        self.assertAlmostEqual(delta, 0.0, delta=0.02)
 
     def test_range_expand_off_keeps_axis(self):
         image, z, _ = self._scene()

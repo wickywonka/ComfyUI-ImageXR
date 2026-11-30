@@ -458,10 +458,9 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                 io.Combo.Input(
                     "range_expand", options=["on", "off"], default="on",
                     display_name="Range Expand",
-                    tooltip="Skip/enable the range-expansion + center-bias + push-back preparation (it "
-                            "amplifies the near side, compresses the far disparity, then pushes the whole "
-                            "scene back). Default on. Ignored whenever stereo_baseline_mm > 0: both "
-                            "calibrated routes need an untouched depth axis.",
+                    tooltip="Skip/enable the range-expansion + center-bias preparation (it amplifies the "
+                            "near side and compresses the far disparity). Default on. Ignored whenever "
+                            "stereo_baseline_mm > 0: both calibrated routes need an untouched depth axis.",
                 ),
                 io.Mask.Input(
                     "mask", optional=True,
@@ -609,10 +608,9 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                 io.Combo.Input(
                     "range_expand", options=["on", "off"], default="on",
                     display_name="Range Expand",
-                    tooltip="Skip/enable the range-expansion + center-bias + push-back preparation (it "
-                            "amplifies the near side, compresses the far disparity, then pushes the whole "
-                            "scene back). Default on. Ignored whenever stereo_baseline_mm > 0: both "
-                            "calibrated routes need an untouched depth axis.",
+                    tooltip="Skip/enable the range-expansion + center-bias preparation (it amplifies the "
+                            "near side and compresses the far disparity). Default on. Ignored whenever "
+                            "stereo_baseline_mm > 0: both calibrated routes need an untouched depth axis.",
                 ),
                 io.Float.Input(
                     "pixels_mp", default=2.0, min=0.0, max=64.0, step=0.5,

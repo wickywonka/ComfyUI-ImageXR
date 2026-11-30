@@ -21,7 +21,7 @@ This custom node pack provides four nodes:
 - **ImageXR Mono To Stereo**: a merged version of the two steps above, with the same outputs as the split nodes. The split nodes are recommended.
 The split path (Mono To Depth → Depth To Stereo) also forwards the normal through the new `depth_normal` DepthSocket output (ignored by other backends).
 - **MoGe normal map**: the MoGe-3 estimator also returns a per-pixel unit normal (H, W, 3) and now uses it to sharpen silhouette transitions in the warp; visible via the DepthResult normal field (ignored by other backends).
-- **range_expand toggle** (ImageXR Mono To Stereo / Depth To Stereo): turns the range-expansion + center-bias + push-back preparation (it amplifies the near side, compresses the far disparity, then pushes the whole scene back) on/off. Default on (uses the traditional pop-out chain). Turn it off to skip that stage and feed the percentile-normalized depth (plus optional normal fusion) directly to the warp.
+- **range_expand toggle** (ImageXR Mono To Stereo / Depth To Stereo): turns the range-expansion + center-bias preparation (it amplifies the near side and compresses the far disparity) on/off. Default on (uses the traditional pop-out chain). Turn it off to skip that stage and feed the percentile-normalized depth (plus optional normal fusion) directly to the warp.
 - **depth_processing toggle** (ImageXR Mono To Stereo / Depth To Stereo): turns the RGB-guided bilateral + edge-adaptive-blur preparation chain on/off. Default off (percentile normalization + optional normal fusion). Turn depth_processing on if you want the full preparation chain.
 - **ImageXR VR Viewer**: the required output node. Previews the side-by-side stereo image, saves the left/right eye images to `output/imagexr/latest/`, and provides a "Web XR" button. With `geometry` connected it also saves `geometry.json`; the viewer sizes and places the plane as `W*D/f` from that contract.
 
@@ -42,7 +42,7 @@ When both are connected, the mask takes priority, and the output is RGB.
 - **screen_distance_m** (default 0 = auto): plane placement. With a focal length the subject plane is clamped to 0.5-4 m; without one it stays at 1 m. A manual value (0.2-10 m) wins and the pair is synthesized for it.
 - **virtual_near_m / virtual_far_m** (default 0.3 / 10 m): no-focal route only. The subject plane maps to the screen distance; near and far ends map logarithmically to these virtual depths.
 - **depth_processing** (default off): turns the RGB-guided bilateral + edge-adaptive-blur preparation chain on/off (skipped by default, keeping percentile normalization + optional normal fusion).
-- **range_expand** (default on): turns the range-expansion + center-bias + push-back preparation on/off (amplifies the near side, compresses the far disparity, then pushes the whole scene back). Turn it off to feed the percentile-normalized depth (+ optional normal fusion) directly to the warp. Ignored whenever `stereo_baseline_mm` > 0: both calibrated routes need an untouched depth axis.
+- **range_expand** (default on): turns the range-expansion + center-bias preparation on/off (amplifies the near side and compresses the far disparity). Turn it off to feed the percentile-normalized depth (+ optional normal fusion) directly to the warp. Ignored whenever `stereo_baseline_mm` > 0: both calibrated routes need an untouched depth axis.
 
 ## Depth models
 

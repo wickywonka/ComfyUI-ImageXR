@@ -273,6 +273,7 @@ def _synthesize_stereo(image, depth, mask, strength, normal=None,
             range_expand=range_expand,
             focal_px=focal_px,
             baseline_mm=baseline_mm,
+            alpha=image_alpha if alpha_composite else None,
         )
         left, right = left.cpu(), right.cpu()
     else:
@@ -283,13 +284,15 @@ def _synthesize_stereo(image, depth, mask, strength, normal=None,
             range_expand=range_expand,
             focal_px=focal_px,
             baseline_mm=baseline_mm,
+            alpha=image_alpha if alpha_composite else None,
         )
     if alpha_composite:
-        alpha = fg_src.unsqueeze(0)  # (1, H, W)
+        alpha_l = meta["alpha_left"].unsqueeze(0).cpu()
+        alpha_r = meta["alpha_right"].unsqueeze(0).cpu()
         stereo = torch.cat([
-            torch.cat([left, alpha], dim=0),
-            torch.cat([right, alpha], dim=0),
-        ], dim=2)  # (4, H, 2W): left/right side by side, RGBA instead of RGB
+            torch.cat([left, alpha_l], dim=0),
+            torch.cat([right, alpha_r], dim=0),
+        ], dim=2)  # (4, H, 2W): each eye's alpha follows its own parallax
     else:
         stereo = torch.cat([left, right], dim=2)  # (3, H, 2W) 左右并排
     meta["alpha_composite"] = alpha_composite
@@ -403,8 +406,9 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                 "mask here does NOT re-run the depth model. "
                 "Connect stereo to the ImageXR VR Viewer (the required output "
                 "node) to preview and enter WebXR on the headset. Pass an RGBA "
-                "image to keep transparency (the pair floats in passthrough "
-                "mode); pass a subject mask instead to keep the background and "
+                "image to keep transparency (the alpha is warped alongside the "
+                "RGB and the pair floats in passthrough mode); pass a subject mask "
+                "instead to keep the background and "
                 "make the person more 3D."
             ),
             inputs=[
@@ -520,7 +524,8 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                 "rectified left/right stereo pair (returned as a side-by-side "
                 "image). Connect stereo to the ImageXR VR Viewer (the required "
                 "output node) to preview and enter WebXR on the headset. "
-                "Pass an RGBA image to keep transparency (the pair floats in passthrough mode). "
+                "Pass an RGBA image to keep transparency; the alpha follows the "
+                "parallax, so the pair floats in passthrough mode. "
                 "Pass a subject mask instead to keep the background and make the person more 3D. "
                 "For cheaper iteration, use ImageXR Mono To Depth + ImageXR Depth To Stereo."
             ),

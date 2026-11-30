@@ -42,7 +42,7 @@
   },
   "ImageXR_DepthToStereo": {
     "display_name": "ImageXR 深度转立体",
-    "description": "从 ImageXR Mono To Depth 估计的度量深度图合成校正后的左右眼图像。修改 strength / mask 不会重新运行深度模型。stereo 输出连接 ImageXR VR Viewer（必需的输出节点）预览并进入头显 WebXR。传入 RGBA 图像保留透明度（透视模式下主体悬浮）；或传入主体掩码保留背景、让人物更立体。",
+    "description": "从 ImageXR Mono To Depth 估计的度量深度图合成校正后的左右眼图像。修改 strength / mask 不会重新运行深度模型。stereo 输出连接 ImageXR VR Viewer（必需的输出节点）预览并进入头显 WebXR。传入 RGBA 图像保留透明度（alpha 与 RGB 同步变形，透视模式下主体悬浮）；或传入主体掩码保留背景、让人物更立体。",
     "inputs": {
       "image": {
         "name": "图像",
@@ -99,7 +99,7 @@
   },
   "ImageXR_MonoToStereo": {
     "display_name": "ImageXR 单目转立体",
-    "description": "从单张图片估计度量深度并合成校正后的左右眼立体图（输出为左右并排图像）。stereo 输出连接 ImageXR VR Viewer（必需的输出节点）预览并进入头显 WebXR。传入 RGBA 图像保留透明度（透视模式下主体悬浮）；或传入主体掩码保留背景、让人物更立体。想要更便宜的迭代，请使用 ImageXR Mono To Depth + ImageXR Depth To Stereo。",
+    "description": "从单张图片估计度量深度并合成校正后的左右眼立体图（输出为左右并排图像）。stereo 输出连接 ImageXR VR Viewer（必需的输出节点）预览并进入头显 WebXR。传入 RGBA 图像保留透明度（alpha 随视差同步变形，透视模式下主体悬浮）；或传入主体掩码保留背景、让人物更立体。想要更便宜的迭代，请使用 ImageXR Mono To Depth + ImageXR Depth To Stereo。",
     "inputs": {
       "image": {
         "name": "图像",

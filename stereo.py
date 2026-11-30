@@ -395,7 +395,8 @@ def _fill_disocclusion(warped: torch.Tensor, valid: torch.Tensor,
 def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
                conv: float, edgeW: torch.Tensor, chunk_rows: int | None = None,
                edge_map: torch.Tensor | None = None,
-               shift_px: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, dict]:
+               shift_px: torch.Tensor | None = None,
+               aux: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Occlusion-aware inverse gather for both eyes, sharing the row-wise gathers.
 
     For each output column u, solve  e(t) = t + K*(d(u+t) - conv) = 0  over the
@@ -410,6 +411,10 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     shift_px replaces the strength-based shift with an explicit signed
     left-eye displacement map in pixels (focal-length mode). The right eye is
     its negation, as with the strength path.
+
+    aux (C, H, W), e.g. an alpha channel, is warped with the same per-eye
+    coordinates and the same hole fill, so transparency follows the parallax.
+    Its warped copies come back as masks["left_aux"] / masks["right_aux"].
 
     Returns (left, right, masks) with masks = {"left_valid", "left_depth",
     "right_valid", "right_depth"} — valid is True where a trusted crossing was
@@ -469,6 +474,7 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
           * 2.0 / max(h - 1, 1)) - 1.0
 
     outs = []
+    aux_outs = []
     for x_final, valid, picked in (
         (x_final_l, valid_l, depth_l),
         (x_final_r, valid_r, depth_r),
@@ -479,8 +485,15 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
                             padding_mode="border", align_corners=True)[0]
         out = _fill_disocclusion(out, valid, picked)
         outs.append(out.clamp_(0.0, 1.0))
+        if aux is not None:
+            a = F.grid_sample(aux.unsqueeze(0).float(), grid, mode="bilinear",
+                              padding_mode="border", align_corners=True)[0]
+            a = _fill_disocclusion(a, valid, picked)
+            aux_outs.append(a.clamp_(0.0, 1.0))
     masks = {"left_valid": valid_l, "left_depth": depth_l,
              "right_valid": valid_r, "right_depth": depth_r}
+    if aux_outs:
+        masks["left_aux"], masks["right_aux"] = aux_outs[0], aux_outs[1]
     return outs[0], outs[1], masks
 
 
@@ -532,6 +545,7 @@ def synthesize_stereo(
     range_expand: bool = True,
     focal_px: float | None = None,
     baseline_mm: float = 0.0,
+    alpha: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Warp one view into rectified left/right images from metric depth.
 
@@ -575,6 +589,9 @@ def synthesize_stereo(
             stereo geometry instead of `strength`; `strength` is ignored.
         baseline_mm: physical interocular distance in millimeters. 0 = off
             (strength-based relative parallax).
+        alpha: optional (H, W) alpha channel. It is warped with the same
+            per-eye coordinates as the RGB content; the warped copies are
+            returned as meta["alpha_left"] / meta["alpha_right"].
 
     Returns (left, right, meta) where meta carries the convergence,
     max_depth_m, per-eye valid masks and the left/right consistency stats.
@@ -641,8 +658,16 @@ def synthesize_stereo(
         span = min(image.shape[-2], image.shape[-1])
         shift_px = _metric_shift(d, depth_lo, depth_hi, convergence,
                                  float(focal_px), baseline_mm, max_depth_m, span)
+    aux = None
+    if alpha is not None:
+        aux = alpha.to(device, dtype=torch.float32)
+        if aux.shape != d.shape:
+            aux = F.interpolate(aux.reshape(1, 1, *aux.shape), size=d.shape,
+                                mode="bilinear", align_corners=False)[0, 0]
+        aux = aux.clamp(0.0, 1.0).reshape(1, *d.shape)
     left, right, masks = _warp_eyes(image, d, strength, convergence, edgeW,
-                                    edge_map=edge_map, shift_px=shift_px)
+                                    edge_map=edge_map, shift_px=shift_px,
+                                    aux=aux)
     # Left/right consistency: where both eyes found a crossing, compare the
     # two picked source depths. Pixels where only one eye found one are the
     # silhouette-sliver exposure band and are counted as gaps, not mismatch.
@@ -676,4 +701,7 @@ def synthesize_stereo(
             "hole_pct": float(hole.float().mean() * 100.0),
         },
     }
+    if alpha is not None:
+        meta["alpha_left"] = masks["left_aux"]
+        meta["alpha_right"] = masks["right_aux"]
     return left, right, meta

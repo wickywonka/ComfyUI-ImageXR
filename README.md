@@ -30,7 +30,7 @@ The split path (Mono To Depth → Depth To Stereo) also forwards the normal thro
 Input is a single image (when batch input is provided, the first image is used).
 
 When a mask is connected (e.g. `LoadImageMask` with channel=A), the convergence-plane estimation is applied only within the subject region; the background keeps its original gradients, and the output is RGB.
-If an RGBA image is passed directly, the output is RGBA; the subject can float in front of the real environment in perspective (AR) mode.
+If an RGBA image is passed directly, the output is RGBA; each eye's alpha is warped with the same coordinates as its RGB, so the cutout follows the parallax and the subject can float in front of the real environment in perspective (AR) mode.
 When both are connected, the mask takes priority, and the output is RGB.
 
 ## Parameters

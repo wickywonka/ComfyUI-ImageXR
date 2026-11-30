@@ -434,5 +434,42 @@ class HoleFillTest(unittest.TestCase):
         self.assertTrue(bool((left[:, hole] < 0.5).all()))
 
 
+class AlphaWarpTest(unittest.TestCase):
+    def _scene(self):
+        h, w = 32, 64
+        alpha = torch.zeros(h, w)
+        alpha[:, 32:] = 1.0
+        image = torch.zeros(3, h, w)
+        image[0] = alpha                # red channel mirrors the alpha
+        z = torch.full((h, w), 5.0)
+        z[:, 32:] = 1.0
+        return image, z, alpha
+
+    def test_alpha_follows_rgb_warp(self):
+        image, z, alpha = self._scene()
+        left, right, meta = stereo.synthesize_stereo(
+            image, z, strength=0.1, alpha=alpha, range_expand=False)
+        self.assertTrue(torch.allclose(meta["alpha_left"][0], left[0], atol=1e-6))
+        self.assertTrue(torch.allclose(meta["alpha_right"][0], right[0], atol=1e-6))
+
+    def test_alpha_follows_rgb_with_holes(self):
+        image, z, alpha = self._scene()
+        left, _, meta = stereo.synthesize_stereo(
+            image, z, strength=0.2, alpha=alpha, range_expand=False)
+        self.assertTrue(torch.allclose(meta["alpha_left"][0], left[0], atol=1e-6))
+
+    def test_alpha_moves_with_parallax(self):
+        image, z, alpha = self._scene()
+        _, _, meta = stereo.synthesize_stereo(
+            image, z, strength=0.1, alpha=alpha, range_expand=False)
+        self.assertFalse(torch.equal(meta["alpha_left"], alpha))
+        self.assertFalse(torch.equal(meta["alpha_left"], meta["alpha_right"]))
+
+    def test_no_alpha_key_without_input(self):
+        image, z, _ = self._scene()
+        _, _, meta = stereo.synthesize_stereo(image, z, strength=0.01)
+        self.assertNotIn("alpha_left", meta)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -653,5 +653,73 @@ class ModelReleaseTest(unittest.TestCase):
         self.assertEqual(next(model.parameters()).device.type, "cpu")
 
 
+class RangeShapeTest(unittest.TestCase):
+    def _scene(self):
+        torch.manual_seed(21)
+        h = w = 64
+        z = torch.full((h, w), 5.0)
+        z[16:48, 16:48] = 1.5
+        image = torch.rand(3, h, w)
+        fg = torch.zeros(h, w, dtype=torch.bool)
+        fg[16:48, 16:48] = True
+        return image, z, fg
+
+    def test_subject_mean_sits_behind_plane(self):
+        image, z, fg = self._scene()
+        _, _, meta = stereo.synthesize_stereo(
+            image, z, strength=0.006, fg=fg, range_expand=True)
+        delta = float(meta["final_depth"][fg].mean()) - meta["convergence"]
+        self.assertAlmostEqual(delta, -stereo.DEPTH_PUSH_BACK, delta=0.03)
+
+    def test_range_expand_off_keeps_axis(self):
+        image, z, _ = self._scene()
+        _, _, meta = stereo.synthesize_stereo(
+            image, z, strength=0.006, range_expand=False)
+        d = meta["final_depth"]
+        self.assertGreaterEqual(float(d.min()), -0.01)
+        self.assertLessEqual(float(d.max()), 1.01)
+
+
+class ConvergenceTest(unittest.TestCase):
+    def test_auto_convergence_subject_median(self):
+        torch.manual_seed(22)
+        z = torch.full((64, 64), 5.0)
+        z[16:48, 16:48] = 1.5
+        fg = torch.zeros(64, 64, dtype=torch.bool)
+        fg[16:48, 16:48] = True
+        d = stereo._percentile_depth(z)
+        want = min(float(stereo._safe_quantile(d[fg], 0.5)), 0.95)
+        got = stereo.auto_convergence(z, stereo.auto_max_depth_m(z), fg)
+        self.assertAlmostEqual(got, want, places=5)
+
+    def test_subject_median_falls_back_to_p20(self):
+        d = torch.linspace(0.0, 1.0, 64 * 64).reshape(64, 64)
+        fg = torch.zeros(64, 64, dtype=torch.bool)
+        fg[0, 0] = True
+        got = stereo._subject_median(d, fg)
+        want = float(stereo._safe_quantile(d, 0.20))
+        self.assertAlmostEqual(got, want, places=5)
+
+    def test_subject_median_cap(self):
+        d = torch.full((32, 32), 0.99)
+        d[0, 0] = 0.5
+        fg = torch.ones(32, 32, dtype=torch.bool)
+        self.assertLessEqual(stereo._subject_median(d, fg), 0.95)
+
+
+class LargeFrameSmokeTest(unittest.TestCase):
+    def test_720p_smoke(self):
+        torch.manual_seed(23)
+        h, w = 720, 1280
+        z = 1.0 + 8.0 * torch.rand(h, w)
+        image = torch.rand(3, h, w)
+        left, right, meta = stereo.synthesize_stereo(
+            image, z, strength=0.006, depth_processing=False)
+        self.assertEqual(tuple(left.shape), (3, h, w))
+        self.assertEqual(tuple(right.shape), (3, h, w))
+        self.assertTrue(torch.isfinite(left).all())
+        self.assertIn("jump_tol_px", meta["parallax"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

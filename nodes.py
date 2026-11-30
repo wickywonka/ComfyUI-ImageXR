@@ -459,8 +459,9 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                 ),
                 io.Mask.Output(
                     "disocclusion_mask",
-                    tooltip="Exposed band behind the silhouette: 1.0 = no valid source found "
-                            "(nothing to sample; e.g. for background fill).",
+                    tooltip="Exposed band behind the silhouette: 1.0 = no valid source found. "
+                            "The stereo images fill this band from the bordering background; "
+                            "the mask still reports where the band is.",
                 ),
                 io.Image.Output(
                     "depth_preview",

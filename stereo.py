@@ -57,6 +57,15 @@ DEPTH_RELIEF_GAIN = 0.6
 # 深度异常值（近端尖峰）会让 f*B/z 爆掉扫描宽度，必须限幅。隐藏常量。
 METRIC_MAX_SHIFT_FRAC = 0.02
 
+# 遮挡孔洞填充：两侧有效像素的拾取深度差不超过该值（归一化单位）时视为同一层，
+# 按距离混合；否则只取更远（背景）的一侧，避免前景颜色渗入孔洞。隐藏常量。
+HOLE_FILL_BLEND_DEPTH = 0.05
+
+# 可信交点上限：相邻采样列的单眼位移差超过该像素数时，视为跨越深度断层的
+# 虚假交点（线性插值无法跨过跳变）。该区间不参与“最近深度胜出”，对应输出
+# 像素成为遮挡孔洞，再由相邻背景填充。隐藏常量。
+ROOT_MAX_JUMP_PX = 2.0
+
 
 
 
@@ -277,17 +286,30 @@ def _edge_fade(w: int, device) -> torch.Tensor:
 def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
               reach: int, w: int, u: torch.Tensor) -> torch.Tensor:
     """Occlusion-aware crossing scan for one block of rows; returns the float
-    source-x column index per (block-row, column)."""
+    source-x column index per (block-row, column).
+
+    A crossing is trusted only when the shift changes gradually across its tap
+    pair: a depth discontinuity makes the linear interpolation produce a root
+    that does not exist, which would paint foreground into the exposed band.
+    Untrusted intervals are dropped, so those pixels come back as holes and
+    the caller fills them from the surrounding background.
+    """
     t_view = t.view(1, 1, -1)
     e = t_view + off_src
     e0, e1 = e[..., :-1], e[..., 1:]
     den = (e1 - e0)
     cross = (e0 * e1 <= 0.0) & (den.abs() > 1e-5)            # (hb, W, T-1)
+    # A tap pair that straddles a depth discontinuity yields a false root:
+    # linear interpolation cannot cross the jump, so the sampled source blends
+    # foreground into the exposed band. Only intervals whose shift changes
+    # gradually are trusted; the rest stay holes for the background fill.
+    jump = (off_src[..., 1:] - off_src[..., :-1]).abs()
     f = (-e0 / den).clamp(0.0, 1.0)
     t_idx = torch.arange(2 * reach, device=off_src.device, dtype=torch.float32)
     root_t = (t_idx.view(1, 1, -1) + f) - reach               # (hb, W, T-1)
     d_root = d_src[..., :-1] + f * (d_src[..., 1:] - d_src[..., :-1])
-    score = torch.where(cross, d_root, torch.full_like(d_root, -1e9))
+    score = torch.where(cross & (jump <= ROOT_MAX_JUMP_PX), d_root,
+                        torch.full_like(d_root, -1e9))
     best = score.argmax(-1)                                   # (hb, W)
     best_t = torch.gather(root_t, 2, best.unsqueeze(-1)).squeeze(-1)
     has = score.max(-1).values > -1e8
@@ -322,6 +344,54 @@ def _edge_suppress(d: torch.Tensor, width: int = 13) -> torch.Tensor:
     return _gaussian_blur(w, sigma=4.0, kernel_size=width)
 
 
+def _fill_disocclusion(warped: torch.Tensor, valid: torch.Tensor,
+                       picked_depth: torch.Tensor) -> torch.Tensor:
+    """Fill the exposed band from the background that borders it, per row.
+
+    A pixel with no crossing keeps its identity sample, which is the occluding
+    surface rather than the background behind it. For each hole, borrow the
+    nearest valid pixel to the left and to the right on the same row: when
+    both sides sit at a similar depth (the usual all-background hole) they are
+    blended by inverse distance so the band keeps the background gradient;
+    when one side is the shifted foreground, only the farther side is used so
+    no foreground colour leaks in. Rows with no valid pixel keep the identity
+    sample. Returns a new (C, H, W) tensor; `valid` and `picked_depth` are
+    (H, W), `picked_depth` nearer = 1.
+    """
+    h, w = valid.shape
+    if w < 2:
+        return warped
+    device = warped.device
+    cols = torch.arange(w, device=device).view(1, w).expand(h, w)
+    left_idx = torch.cummax(
+        torch.where(valid, cols, torch.full_like(cols, -1)), dim=1
+    ).values
+    right_idx = torch.cummin(
+        torch.where(valid.flip(1), cols.flip(1), torch.full_like(cols, w)), dim=1
+    ).values.flip(1)
+    has_l = left_idx >= 0
+    has_r = right_idx < w
+
+    dist_l = (cols - left_idx).clamp(min=0).float()
+    dist_r = (right_idx - cols).clamp(min=0).float()
+    li = left_idx.clamp(0, w - 1)
+    ri = right_idx.clamp(0, w - 1)
+    cl = torch.gather(warped, 2, li.unsqueeze(0).expand_as(warped))
+    cr = torch.gather(warped, 2, ri.unsqueeze(0).expand_as(warped))
+    dl = torch.gather(picked_depth, 1, li)
+    dr = torch.gather(picked_depth, 1, ri)
+
+    wl = 1.0 / (dist_l + 1.0)
+    wr = 1.0 / (dist_r + 1.0)
+    blended = (cl * wl.unsqueeze(0) + cr * wr.unsqueeze(0)) / (wl + wr).unsqueeze(0)
+    farther = torch.where((dl <= dr).unsqueeze(0), cl, cr)
+    close = ((dl - dr).abs() <= HOLE_FILL_BLEND_DEPTH).unsqueeze(0)
+    fill = torch.where(close, blended, farther)
+    fill = torch.where(has_r.unsqueeze(0), torch.where(has_l.unsqueeze(0), fill, cr), cl)
+    keep = (valid | ~(has_l | has_r)).unsqueeze(0)
+    return torch.where(keep, warped, fill)
+
+
 def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
                conv: float, edgeW: torch.Tensor, chunk_rows: int | None = None,
                edge_map: torch.Tensor | None = None,
@@ -342,9 +412,11 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     its negation, as with the strength path.
 
     Returns (left, right, masks) with masks = {"left_valid", "left_depth",
-    "right_valid", "right_depth"} — valid is True where a crossing was found,
-    depth is the picked source depth (nearer = 1). Pixels with no crossing are
-    the exposure band exposed behind the silhouette.
+    "right_valid", "right_depth"} — valid is True where a trusted crossing was
+    found, depth is the picked source depth (nearer = 1). Pixels with no
+    trusted crossing are the exposure band behind the silhouette; the returned
+    images fill them from the bordering background (see _fill_disocclusion)
+    while the masks still report the exposed band.
     """
     h, w = d.shape
     device = d.device
@@ -397,11 +469,15 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
           * 2.0 / max(h - 1, 1)) - 1.0
 
     outs = []
-    for x_final in (x_final_l, x_final_r):
+    for x_final, valid, picked in (
+        (x_final_l, valid_l, depth_l),
+        (x_final_r, valid_r, depth_r),
+    ):
         gx = (x_final * 2.0 / max(w - 1, 1)) - 1.0
         grid = torch.stack([gx, gy], -1).unsqueeze(0)        # (1, H, W, 2)
         out = F.grid_sample(image.unsqueeze(0).float(), grid, mode="bilinear",
                             padding_mode="border", align_corners=True)[0]
+        out = _fill_disocclusion(out, valid, picked)
         outs.append(out.clamp_(0.0, 1.0))
     masks = {"left_valid": valid_l, "left_depth": depth_l,
              "right_valid": valid_r, "right_depth": depth_r}

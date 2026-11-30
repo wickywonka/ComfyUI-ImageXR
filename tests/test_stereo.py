@@ -382,5 +382,57 @@ class MetricParallaxTest(unittest.TestCase):
         self.assertEqual(meta["parallax"]["mode"], "relative")
 
 
+class HoleFillTest(unittest.TestCase):
+    def test_farther_side_wins(self):
+        warped = torch.zeros(3, 1, 6)
+        warped[:, 0, :3] = 0.2
+        warped[:, 0, 3:] = 0.8
+        valid = torch.tensor([[True, True, False, True, True, True]])
+        depth = torch.tensor([[0.1, 0.1, 0.0, 0.9, 0.9, 0.9]])
+        out = stereo._fill_disocclusion(warped, valid, depth)
+        self.assertTrue(torch.allclose(out[:, 0, 2], torch.full((3,), 0.2)))
+
+    def test_equal_background_blends_by_distance(self):
+        warped = torch.zeros(3, 1, 5)
+        warped[:, 0, 4] = 1.0
+        valid = torch.tensor([[True, False, False, False, True]])
+        depth = torch.tensor([[0.1, 0.0, 0.0, 0.0, 0.1]])
+        out = stereo._fill_disocclusion(warped, valid, depth)
+        self.assertAlmostEqual(float(out[0, 0, 2]), 0.5, places=6)
+        self.assertAlmostEqual(float(out[0, 0, 1]), 1.0 / 3.0, places=5)
+
+    def test_single_side(self):
+        warped = torch.zeros(3, 1, 3)
+        warped[:, 0, 1:] = 0.7
+        valid = torch.tensor([[False, True, True]])
+        depth = torch.tensor([[0.0, 0.2, 0.2]])
+        out = stereo._fill_disocclusion(warped, valid, depth)
+        self.assertTrue(torch.allclose(out[:, 0, 0], torch.full((3,), 0.7)))
+
+    def test_no_valid_row_keeps_identity(self):
+        warped = torch.rand(3, 1, 4)
+        valid = torch.zeros(1, 4, dtype=torch.bool)
+        depth = torch.zeros(1, 4)
+        out = stereo._fill_disocclusion(warped, valid, depth)
+        self.assertTrue(torch.equal(out, warped))
+
+    def test_warp_fills_hole_with_background(self):
+        h, w = 32, 64
+        d = torch.zeros(h, w)
+        d[:, 32:] = 1.0                      # near right half
+        image = torch.zeros(3, h, w)
+        image[..., :32] = 0.2                # far half is dark
+        image[..., 32:] = 0.9                # near half is bright
+        edgeW = stereo._edge_fade(w, d.device)
+        left, _, masks = stereo._warp_eyes(
+            image, d, strength=0.2, conv=0.0, edgeW=edgeW,
+            edge_map=torch.zeros(h, w))
+        hole = ~masks["left_valid"]
+        self.assertTrue(bool(hole.any()))
+        # The exposed band sits on the far side; the fill must take that dark
+        # background instead of the identity-sampled bright foreground.
+        self.assertTrue(bool((left[:, hole] < 0.5).all()))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

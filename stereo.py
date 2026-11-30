@@ -69,6 +69,12 @@ HOLE_FILL_BLEND_DEPTH = 0.05
 HOLE_FILL_FLAT_EPS = 0.03
 HOLE_FILL_STRUCT_SIGMA = 2.0
 
+# 多尺度填充：孔洞带宽（八向最近有效像素的最小距离）超过该像素数时启用
+# 金字塔。先把宽孔洞在半分辨率上闭合，再逐层上采样修正，避免一条长带
+# 只剩线性渐变。层级数受控于图像最小边。隐藏常量。
+HOLE_FILL_MULTISCALE_BAND_PX = 40.0
+HOLE_FILL_MULTISCALE_LEVELS = 3
+
 # 可信交点判断线：相邻采样列的单眼位移差超过该像素数时，视为跨越深度断层的
 # 虚假交点（线性插值无法跨过跳变）。判断线随全场最大位移缩放：
 # 0.25 × max|a|，下限 2 px（小图/弱效果保持原行为），上限 8 px（大图/强效果
@@ -527,6 +533,90 @@ def _fill_disocclusion(warped: torch.Tensor, valid: torch.Tensor,
     return torch.where(untouched, warped, fill)
 
 
+def _hole_band(valid: torch.Tensor) -> torch.Tensor:
+    """Distance from every pixel to the nearest valid pixel on any side."""
+    _, dl, _, dr = _nearest_axis(valid, 1)
+    _, du, _, dd = _nearest_axis(valid, 0)
+    return torch.minimum(torch.minimum(dl, dr), torch.minimum(du, dd))
+
+
+def _downsample_fill_inputs(warped: torch.Tensor, valid: torch.Tensor,
+                            picked_depth: torch.Tensor,
+                            guide: torch.Tensor | None):
+    """Half-resolution copies. A coarse pixel stays valid only when all four
+    of its taps are valid, so the band never shrinks across levels."""
+    w4 = valid.to(warped.dtype).view(1, 1, *valid.shape)
+    den = F.avg_pool2d(w4, 2)
+    num = F.avg_pool2d(warped.unsqueeze(0) * w4, 2)
+    color = num / den.clamp(min=1e-8)
+    empty = den.min() < 1e-8
+    size = den.shape[-2:]
+    if empty:
+        # A fully invalid coarse pixel has no colour of its own; the bilinear
+        # value keeps the pyramid free of black seeds until the fill runs.
+        clean = F.interpolate(warped.unsqueeze(0), size=size, mode="bilinear",
+                              align_corners=False)
+        color = torch.where(den > 1e-8, color, clean)
+    d2 = (F.avg_pool2d(picked_depth.view(1, 1, *picked_depth.shape) * w4, 2)
+          / den.clamp(min=1e-8))
+    g2 = None
+    if guide is not None:
+        g2 = F.avg_pool2d(guide.unsqueeze(0) * w4, 2) / den.clamp(min=1e-8)
+        if empty:
+            gclean = F.interpolate(guide.unsqueeze(0), size=size,
+                                   mode="bilinear", align_corners=False)
+            g2 = torch.where(den > 1e-8, g2, gclean)
+        g2 = g2[0]
+    return (color[0], (den >= 0.999).squeeze(0).squeeze(0),
+            d2.squeeze(0).squeeze(0), g2)
+
+
+def _fill_multiscale(warped: torch.Tensor, valid: torch.Tensor,
+                     picked_depth: torch.Tensor,
+                     guide: torch.Tensor | None = None,
+                     levels: int = HOLE_FILL_MULTISCALE_LEVELS) -> torch.Tensor:
+    """Coarse-to-fine fill: close the band at half resolution first.
+
+    A wide band has no usable neighbour inside the row, so the single pass can
+    only draw a line between its two ends. Halving the resolution also halves
+    the band, which lets the four-way fill reach real background on both
+    sides; each coarser result seeds the next finer level. Only pixels that are
+    still holes at that level are replaced, so valid content is never touched.
+    """
+    pyramid = []
+    c, v, d, g = warped, valid, picked_depth, guide
+    for _ in range(max(1, levels) - 1):
+        if min(c.shape[-2:]) < 8:
+            break
+        c, v, d, g = _downsample_fill_inputs(c, v, d, g)
+        if min(c.shape[-2:]) < 4:
+            break
+        pyramid.append((c, v, d, g))
+    if not pyramid:
+        return _fill_disocclusion(warped, valid, picked_depth, guide)
+
+    base = _fill_disocclusion(*pyramid[-1])
+    for c, v, d, g in reversed(pyramid[:-1]):
+        up = F.interpolate(base.unsqueeze(0), size=c.shape[-2:], mode="bilinear",
+                           align_corners=False)[0]
+        base = _fill_disocclusion(torch.where(v.unsqueeze(0), c, up), v, d, g)
+    up = F.interpolate(base.unsqueeze(0), size=warped.shape[-2:], mode="bilinear",
+                       align_corners=False)[0]
+    seed = torch.where(valid.unsqueeze(0), warped, up)
+    return _fill_disocclusion(seed, valid, picked_depth, guide)
+
+
+def _fill_holes(warped: torch.Tensor, valid: torch.Tensor,
+                picked_depth: torch.Tensor,
+                guide: torch.Tensor | None = None) -> torch.Tensor:
+    """Single pass for ordinary bands, coarse-to-fine for wide ones."""
+    if bool(valid.all()) or not bool(valid.any()):
+        return warped
+    if float(_hole_band(valid).max()) < HOLE_FILL_MULTISCALE_BAND_PX:
+        return _fill_disocclusion(warped, valid, picked_depth, guide)
+    return _fill_multiscale(warped, valid, picked_depth, guide)
+
+
 def _scan_block_rows(h: int, w: int, r0: int, a: torch.Tensor,
                      max_rows: int,
                      element_budget: int = WARP_BLOCK_ELEMENTS) -> tuple[int, int]:
@@ -585,7 +675,8 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     found, depth is the picked source depth (nearer = 1). Pixels with no
     trusted crossing are the exposure band behind the silhouette; the returned
     images fill them from the bordering background (see _fill_disocclusion,
-    which uses the warped image itself as the structural guide) while the
+    which uses the warped image itself as the structural guide; bands wider
+    than the multiscale threshold are closed coarse-to-fine first) while the
     masks still report the exposed band.
     """
     h, w = d.shape
@@ -666,12 +757,12 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
         grid = torch.stack([gx, gy], -1).unsqueeze(0)        # (1, H, W, 2)
         out = F.grid_sample(image.unsqueeze(0).float(), grid, mode="bilinear",
                             padding_mode="border", align_corners=True)[0]
-        out = _fill_disocclusion(out, valid, picked, guide=out)
+        out = _fill_holes(out, valid, picked, guide=out)
         outs.append(out.clamp_(0.0, 1.0))
         if aux is not None:
             a = F.grid_sample(aux.unsqueeze(0).float(), grid, mode="bilinear",
                               padding_mode="border", align_corners=True)[0]
-            a = _fill_disocclusion(a, valid, picked)
+            a = _fill_holes(a, valid, picked)
             aux_outs.append(a.clamp_(0.0, 1.0))
     masks = {"left_valid": valid_l, "left_depth": depth_l,
              "right_valid": valid_r, "right_depth": depth_r,

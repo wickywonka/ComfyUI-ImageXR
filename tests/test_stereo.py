@@ -8,6 +8,7 @@ import sys
 import unittest
 import importlib.util
 import math
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -607,6 +608,57 @@ class HoleFillTest(unittest.TestCase):
         # The exposed band sits on the far side; the fill must take that dark
         # background instead of the identity-sampled bright foreground.
         self.assertTrue(bool((left[:, hole] < 0.5).all()))
+
+
+class MultiscaleFillTest(unittest.TestCase):
+    def _scene(self, h=64, w=300, left=100, right=200):
+        warped = torch.full((3, h, w), 1.0)
+        warped[..., :left] = 0.2
+        warped[..., right:] = 0.2
+        valid = torch.ones(h, w, dtype=torch.bool)
+        valid[:, left:right] = False
+        depth = torch.full((h, w), 0.1)
+        return warped, valid, depth
+
+    def test_hole_band_distance(self):
+        valid = torch.ones(9, 9, dtype=torch.bool)
+        valid[:, 3:6] = False
+        band = stereo._hole_band(valid)
+        self.assertEqual(float(band[4, 3]), 1.0)
+        self.assertEqual(float(band[4, 4]), 2.0)
+        self.assertEqual(float(band[0, 0]), 0.0)
+
+    def test_wide_band_routes_to_multiscale(self):
+        warped, valid, depth = self._scene()
+        with mock.patch.object(stereo, "_fill_multiscale",
+                               wraps=stereo._fill_multiscale) as spy:
+            stereo._fill_holes(warped, valid, depth)
+        self.assertTrue(spy.called)
+
+    def test_narrow_band_stays_single_pass(self):
+        warped, valid, depth = self._scene(left=140, right=160)
+        with mock.patch.object(stereo, "_fill_multiscale",
+                               wraps=stereo._fill_multiscale) as spy:
+            stereo._fill_holes(warped, valid, depth)
+        self.assertFalse(spy.called)
+
+    def test_multiscale_fills_wide_band(self):
+        warped, valid, depth = self._scene()
+        out = stereo._fill_holes(warped, valid, depth, guide=warped)
+        want = torch.full((3, 64, 100), 0.2)
+        self.assertTrue(torch.allclose(out[:, :, 100:200], want, atol=1e-5))
+
+    def test_multiscale_matches_single_on_ramp(self):
+        # A linear ramp is reproduced by both paths; the coarse levels must not
+        # shift the result.
+        h, w = 64, 300
+        ramp = torch.linspace(0.0, 1.0, w).view(1, 1, w).expand(3, h, w).contiguous()
+        valid = torch.ones(h, w, dtype=torch.bool)
+        valid[:, 100:200] = False
+        depth = torch.full((h, w), 0.2)
+        single = stereo._fill_disocclusion(ramp, valid, depth, guide=ramp)
+        multi = stereo._fill_holes(ramp, valid, depth, guide=ramp)
+        self.assertTrue(torch.allclose(single, multi, atol=0.05))
 
 
 class AlphaWarpTest(unittest.TestCase):

@@ -51,41 +51,24 @@ NORMAL_RELIEF_SIGN = 1.0
 DEPTH_RELIEF_GAIN = 0.6
 
 # 度量视差安全上限：focal + baseline 模式下，单眼位移不超过图像较短边的该比例。
-# 深度异常值（近端尖峰）会让 f*B/z 爆掉扫描宽度，必须限幅。上限放宽受填充
-# 能力托底：四向 + 结构引导 + 多尺度填充能处理比单行插值更宽的暴露带。
-# 隐藏常量。
-METRIC_MAX_SHIFT_FRAC = 0.04
+# 深度异常值（近端尖峰）会让 f*B/z 爆掉扫描宽度，必须限幅。隐藏常量。
+METRIC_MAX_SHIFT_FRAC = 0.02
 
 # warp 分块元素预算：单块扫描的 行 × 列 × 扫描宽度 上限。按元素而不是
 # 列数分块，强视差/高分辨率下峰值显存不会失控。隐藏常量。
 WARP_BLOCK_ELEMENTS = 8 << 20
 
-# 遮挡孔洞填充：候选为四向最近的有效像素；深度与最远候选相差不超过该值
-# （归一化单位）时视为同一层并加权混合，否则只保留最远（背景）一侧，避免
-# 前景颜色渗入孔洞。隐藏常量。
+# 遮挡孔洞填充：两侧有效像素的拾取深度差不超过该值（归一化单位）时视为同一层，
+# 按距离混合；否则只取更远（背景）的一侧，避免前景颜色渗入孔洞。隐藏常量。
 HOLE_FILL_BLEND_DEPTH = 0.05
-
-# 结构引导：平滑后的颜色梯度能量相对该参考值归一，梯度大的一轴（与延拓
-# 方向正交的结构）权重被压低。只影响多侧候选的加权，不会把候选降为零。
-# 隐藏常量。
-HOLE_FILL_STRUCT_REF = 0.03
-HOLE_FILL_STRUCT_SIGMA = 2.0
-
-# 多尺度填充：孔洞带宽（四向最近有效像素的最小距离，约等于宽度的一半）
-# 超过该像素数时启用金字塔。先把宽孔洞在半分辨率上闭合，再逐层上采样修正，
-# 避免一条长带只剩线性渐变。层级数受控于图像最小边。隐藏常量。
-HOLE_FILL_MULTISCALE_BAND_PX = 20.0
-HOLE_FILL_MULTISCALE_LEVELS = 3
 
 # 可信交点判断线：相邻采样列的单眼位移差超过该像素数时，视为跨越深度断层的
 # 虚假交点（线性插值无法跨过跳变）。判断线随全场最大位移缩放：
-# 0.25 × max|a|，下限 2 px（小图/弱效果保持原行为），上限 16 px（大图/强效果
-# 避免把合法轮廓斜坡误判为断层）。上限必须与 METRIC_MAX_SHIFT_FRAC 同步：
-# 位移上限 4% 时 4K 短边对应约 86 px，0.25 系数给出 21 px，过小的上限会把
-# 合法斜坡整片拒绝。隐藏常量。
+# 0.25 × max|a|，下限 2 px（小图/弱效果保持原行为），上限 8 px（大图/强效果
+# 避免把合法轮廓斜坡误判为断层）。隐藏常量。
 ROOT_JUMP_FRAC = 0.25
 ROOT_JUMP_MIN_PX = 2.0
-ROOT_JUMP_MAX_PX = 16.0
+ROOT_JUMP_MAX_PX = 8.0
 
 # 挖空预算：整张图被拒绝的比例超过该值时，把判断线放宽一倍重扫一次，
 # 避免噪点深度整片被填。只放宽、不全部信任（全部信任会让假交点重新回来）。
@@ -329,11 +312,10 @@ def _edge_fade(w: int, device) -> torch.Tensor:
 def _jump_tolerance(max_shift_px: float) -> float:
     """Trust line for the crossing scan, scaled by the largest shift on screen.
 
-    25% of the maximum shift, clamped to 2-16 px. The floor keeps small images
+    25% of the maximum shift, clamped to 2-8 px. The floor keeps small images
     and weak parallax at the old behavior; the ceiling stops a high-resolution
     or strong-parallax frame from rejecting valid contour ramps as
-    discontinuities, and it is raised together with METRIC_MAX_SHIFT_FRAC so
-    the two limits stay in step.
+    discontinuities.
     """
     return min(max(ROOT_JUMP_FRAC * float(max_shift_px), ROOT_JUMP_MIN_PX),
                ROOT_JUMP_MAX_PX)
@@ -405,214 +387,52 @@ def _edge_suppress(d: torch.Tensor, width: int = 13) -> torch.Tensor:
     return _gaussian_blur(w, sigma=4.0, kernel_size=width)
 
 
-def _nearest_axis(valid: torch.Tensor, dim: int):
-    """Nearest valid neighbour on both sides of every pixel, along one axis.
-
-    Returns (lo_idx, lo_dist, hi_idx, hi_dist) with the shape of `valid`.
-    lo_idx is -1 where no valid pixel precedes the position; hi_idx is the
-    axis length where none follows. Distances are in pixels (0 on a valid
-    pixel, the axis length when that side has nothing).
-
-    Both scans are cumulative reductions, so the result is independent of any
-    blocking the caller may apply; the whole pass is linear in the pixels.
-    """
-    v = valid.movedim(dim, -1)
-    length = v.shape[-1]
-    pos = torch.arange(length, device=valid.device, dtype=torch.int64).expand_as(v)
-    lo = torch.cummax(torch.where(v, pos, torch.full_like(pos, -1)), dim=-1).values
-    far = torch.full_like(pos, length)
-    # Reverse scan: a forward cummin over the flipped indices keeps the
-    # nearest (smallest original index) valid pixel to the right.
-    hi = torch.cummin(
-        torch.where(v.flip(-1), pos.flip(-1), far), dim=-1
-    ).values.flip(-1)
-    lo_dist = torch.where(lo >= 0, pos - lo, far).to(torch.float32)
-    hi_dist = torch.where(hi < length, hi - pos, far).to(torch.float32)
-    return (lo.movedim(-1, dim), lo_dist.movedim(-1, dim),
-            hi.movedim(-1, dim), hi_dist.movedim(-1, dim))
-
-
-def _structural_energy(guide: torch.Tensor, valid: torch.Tensor,
-                       sigma: float = HOLE_FILL_STRUCT_SIGMA,
-                       kernel_size: int = 7):
-    """Smoothed |dI/dx| and |dI/dy| over the valid region.
-
-    The fill extends along the low-gradient axis: a vertical edge (high
-    |dI/dx|) down-weights the left/right candidates, a horizontal edge
-    down-weights the up/down ones. Gradients touching a hole are dropped, so
-    the identity sample inside the hole cannot fake an edge.
-    """
-    gx = (guide[:, :, 1:] - guide[:, :, :-1]).abs().mean(0)
-    gy = (guide[:, 1:, :] - guide[:, :-1, :]).abs().mean(0)
-    gx = torch.where(valid[:, :-1] & valid[:, 1:], gx, torch.zeros_like(gx))
-    gy = torch.where(valid[:-1, :] & valid[1:, :], gy, torch.zeros_like(gy))
-    ex = F.pad(gx.unsqueeze(0), (0, 1, 0, 0))[0]
-    ey = F.pad(gy.unsqueeze(0), (0, 0, 0, 1))[0]
-    return (_gaussian_blur(ex, sigma=sigma, kernel_size=kernel_size),
-            _gaussian_blur(ey, sigma=sigma, kernel_size=kernel_size))
-
-
 def _fill_disocclusion(warped: torch.Tensor, valid: torch.Tensor,
-                       picked_depth: torch.Tensor,
-                       guide: torch.Tensor | None = None) -> torch.Tensor:
-    """Fill the exposed band from the background that borders it.
+                       picked_depth: torch.Tensor) -> torch.Tensor:
+    """Fill the exposed band from the background that borders it, per row.
 
     A pixel with no crossing keeps its identity sample, which is the occluding
-    surface rather than the background behind it. Each hole borrows the
-    nearest valid pixel on all four sides (left, right, up, down). Candidates
-    at the far end of the band are trusted: one whose picked depth exceeds the
-    farthest candidate by more than HOLE_FILL_BLEND_DEPTH is the occluder and
-    is dropped, so no foreground colour leaks in. The survivors are blended by
-    inverse distance, which keeps the background gradient across the band.
-
-    guide (C, H, W) is the warped image itself when available. Its gradient
-    energy weights the four directions, so the band extends along the local
-    structure instead of always along the row. Sides farther than twice the
-    closest one are dropped, so a band closed by its near side is not pulled
-    towards a distant colour. alpha and other auxiliary channels pass
-    guide=None and keep the plain distance blend.
-
-    Returns a new (C, H, W) tensor; `valid` and `picked_depth` are (H, W),
-    `picked_depth` nearer = 1.
+    surface rather than the background behind it. For each hole, borrow the
+    nearest valid pixel to the left and to the right on the same row: when
+    both sides sit at a similar depth (the usual all-background hole) they are
+    blended by inverse distance so the band keeps the background gradient;
+    when one side is the shifted foreground, only the farther side is used so
+    no foreground colour leaks in. Rows with no valid pixel keep the identity
+    sample. Returns a new (C, H, W) tensor; `valid` and `picked_depth` are
+    (H, W), `picked_depth` nearer = 1.
     """
     h, w = valid.shape
-    if w < 2 or h < 1:
+    if w < 2:
         return warped
+    device = warped.device
+    cols = torch.arange(w, device=device).view(1, w).expand(h, w)
+    left_idx = torch.cummax(
+        torch.where(valid, cols, torch.full_like(cols, -1)), dim=1
+    ).values
+    right_idx = torch.cummin(
+        torch.where(valid.flip(1), cols.flip(1), torch.full_like(cols, w)), dim=1
+    ).values.flip(1)
+    has_l = left_idx >= 0
+    has_r = right_idx < w
 
-    idx_l, dist_l, idx_r, dist_r = _nearest_axis(valid, 1)
-    idx_u, dist_u, idx_d, dist_d = _nearest_axis(valid, 0)
-    # A missing side reports the axis length as its distance, so one
-    # comparison marks availability for all four candidates.
-    dists = torch.stack([dist_l, dist_r, dist_u, dist_d])            # (4, H, W)
-    limits = torch.tensor([w, w, h, h], dtype=dists.dtype,
-                          device=dists.device).view(4, 1, 1)
-    avail = dists < limits
-    idxs = [idx_l, idx_r, idx_u, idx_d]
-    gather_dims = [2, 2, 1, 1]        # in (C, H, W)
-    depth_dims = [1, 1, 0, 0]         # in (H, W)
-    clamp_max = [w - 1, w - 1, h - 1, h - 1]
+    dist_l = (cols - left_idx).clamp(min=0).float()
+    dist_r = (right_idx - cols).clamp(min=0).float()
+    li = left_idx.clamp(0, w - 1)
+    ri = right_idx.clamp(0, w - 1)
+    cl = torch.gather(warped, 2, li.unsqueeze(0).expand_as(warped))
+    cr = torch.gather(warped, 2, ri.unsqueeze(0).expand_as(warped))
+    dl = torch.gather(picked_depth, 1, li)
+    dr = torch.gather(picked_depth, 1, ri)
 
-    depths = torch.stack([
-        torch.gather(picked_depth, depth_dims[k],
-                     idxs[k].clamp(0, clamp_max[k]))
-        for k in range(4)
-    ])
-    # Anchor on the farthest candidate; a nearer neighbour is the occluder and
-    # must never be painted into the exposed band.
-    anchor = torch.where(avail, depths, torch.full_like(depths, float("inf"))).min(0).values
-    keep_c = avail & (depths - anchor.unsqueeze(0) <= HOLE_FILL_BLEND_DEPTH)
-
-    weights = keep_c.to(dists.dtype) / (dists + 1.0)
-    # Drop the sides that sit far beyond the closest one: a band closed by the
-    # near side must not be pulled towards a distant colour, and a 4x4 hole
-    # keeps all four sides while a row-wide band keeps only the rows.
-    d_near = torch.where(keep_c, dists, torch.full_like(dists, float("inf"))).min(0).values
-    weights = torch.where(dists <= d_near.unsqueeze(0) * 2.0 + 1.0, weights,
-                          torch.zeros_like(weights))
-
-    if guide is not None:
-        ex, ey = _structural_energy(guide, valid)
-        w_h = (1.0 / (1.0 + ex / HOLE_FILL_STRUCT_REF)).unsqueeze(0)
-        w_v = (1.0 / (1.0 + ey / HOLE_FILL_STRUCT_REF)).unsqueeze(0)
-        weights = torch.cat([weights[:2] * w_h, weights[2:] * w_v], dim=0)
-
-    den = weights.sum(0)
-    blended = torch.zeros_like(warped)
-    for k in range(4):
-        idx = idxs[k].clamp(0, clamp_max[k])
-        if gather_dims[k] == 2:
-            col = torch.gather(warped, 2, idx.unsqueeze(0).expand_as(warped))
-        else:
-            col = torch.gather(warped, 1, idx.unsqueeze(0).expand_as(warped))
-        blended += col * weights[k].unsqueeze(0)
-
-    fill = blended / den.clamp(min=1e-8).unsqueeze(0)
-    untouched = (valid | ~avail.any(0)).unsqueeze(0)
-    return torch.where(untouched, warped, fill)
-
-
-def _hole_band(valid: torch.Tensor) -> torch.Tensor:
-    """Distance from every pixel to the nearest valid pixel on any side."""
-    _, dl, _, dr = _nearest_axis(valid, 1)
-    _, du, _, dd = _nearest_axis(valid, 0)
-    return torch.minimum(torch.minimum(dl, dr), torch.minimum(du, dd))
-
-
-def _downsample_fill_inputs(warped: torch.Tensor, valid: torch.Tensor,
-                            picked_depth: torch.Tensor,
-                            guide: torch.Tensor | None):
-    """Half-resolution copies. A coarse pixel stays valid only when all four
-    of its taps are valid, so the band never shrinks across levels."""
-    w4 = valid.to(warped.dtype).view(1, 1, *valid.shape)
-    den = F.avg_pool2d(w4, 2)
-    num = F.avg_pool2d(warped.unsqueeze(0) * w4, 2)
-    color = num / den.clamp(min=1e-8)
-    empty = den.min() < 1e-8
-    size = den.shape[-2:]
-    if empty:
-        # A fully invalid coarse pixel has no colour of its own; the bilinear
-        # value keeps the pyramid free of black seeds until the fill runs.
-        clean = F.interpolate(warped.unsqueeze(0), size=size, mode="bilinear",
-                              align_corners=False)
-        color = torch.where(den > 1e-8, color, clean)
-    d2 = (F.avg_pool2d(picked_depth.view(1, 1, *picked_depth.shape) * w4, 2)
-          / den.clamp(min=1e-8))
-    g2 = None
-    if guide is not None:
-        g2 = F.avg_pool2d(guide.unsqueeze(0) * w4, 2) / den.clamp(min=1e-8)
-        if empty:
-            gclean = F.interpolate(guide.unsqueeze(0), size=size,
-                                   mode="bilinear", align_corners=False)
-            g2 = torch.where(den > 1e-8, g2, gclean)
-        g2 = g2[0]
-    return (color[0], (den >= 0.999).squeeze(0).squeeze(0),
-            d2.squeeze(0).squeeze(0), g2)
-
-
-def _fill_multiscale(warped: torch.Tensor, valid: torch.Tensor,
-                     picked_depth: torch.Tensor,
-                     guide: torch.Tensor | None = None,
-                     levels: int = HOLE_FILL_MULTISCALE_LEVELS) -> torch.Tensor:
-    """Coarse-to-fine fill: close the band at half resolution first.
-
-    A wide band has no usable neighbour inside the row, so the single pass can
-    only draw a line between its two ends. Halving the resolution also halves
-    the band, which lets the four-way fill reach real background on both
-    sides; each coarser result seeds the next finer level. Only pixels that are
-    still holes at that level are replaced, so valid content is never touched.
-    """
-    pyramid = []
-    c, v, d, g = warped, valid, picked_depth, guide
-    for _ in range(max(1, levels) - 1):
-        if min(c.shape[-2:]) < 8:
-            break
-        c, v, d, g = _downsample_fill_inputs(c, v, d, g)
-        if min(c.shape[-2:]) < 4:
-            break
-        pyramid.append((c, v, d, g))
-    if not pyramid:
-        return _fill_disocclusion(warped, valid, picked_depth, guide)
-
-    base = _fill_disocclusion(*pyramid[-1])
-    for c, v, d, g in reversed(pyramid[:-1]):
-        up = F.interpolate(base.unsqueeze(0), size=c.shape[-2:], mode="bilinear",
-                           align_corners=False)[0]
-        base = _fill_disocclusion(torch.where(v.unsqueeze(0), c, up), v, d, g)
-    up = F.interpolate(base.unsqueeze(0), size=warped.shape[-2:], mode="bilinear",
-                       align_corners=False)[0]
-    seed = torch.where(valid.unsqueeze(0), warped, up)
-    return _fill_disocclusion(seed, valid, picked_depth, guide)
-
-
-def _fill_holes(warped: torch.Tensor, valid: torch.Tensor,
-                picked_depth: torch.Tensor,
-                guide: torch.Tensor | None = None) -> torch.Tensor:
-    """Single pass for ordinary bands, coarse-to-fine for wide ones."""
-    if bool(valid.all()) or not bool(valid.any()):
-        return warped
-    if float(_hole_band(valid).max()) < HOLE_FILL_MULTISCALE_BAND_PX:
-        return _fill_disocclusion(warped, valid, picked_depth, guide)
-    return _fill_multiscale(warped, valid, picked_depth, guide)
+    wl = 1.0 / (dist_l + 1.0)
+    wr = 1.0 / (dist_r + 1.0)
+    blended = (cl * wl.unsqueeze(0) + cr * wr.unsqueeze(0)) / (wl + wr).unsqueeze(0)
+    farther = torch.where((dl <= dr).unsqueeze(0), cl, cr)
+    close = ((dl - dr).abs() <= HOLE_FILL_BLEND_DEPTH).unsqueeze(0)
+    fill = torch.where(close, blended, farther)
+    fill = torch.where(has_r.unsqueeze(0), torch.where(has_l.unsqueeze(0), fill, cr), cl)
+    keep = (valid | ~(has_l | has_r)).unsqueeze(0)
+    return torch.where(keep, warped, fill)
 
 
 def _scan_block_rows(h: int, w: int, r0: int, a: torch.Tensor,
@@ -659,8 +479,8 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     its negation, as with the strength path.
 
     The trust line for rejecting false crossings scales with the largest shift
-    (2-16 px). If the gate leaves more than HOLE_BUDGET_FRAC of the image as
-    holes, the line is relaxed once (doubled, capped at 16 px) and the scan is
+    (2-8 px). If the gate leaves more than HOLE_BUDGET_FRAC of the image as
+    holes, the line is relaxed once (doubled, capped at 8 px) and the scan is
     repeated; the effective values are reported in masks["jump_tol_px"] and
     masks["jump_tol_relaxed"].
 
@@ -672,10 +492,8 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     "right_valid", "right_depth"} — valid is True where a trusted crossing was
     found, depth is the picked source depth (nearer = 1). Pixels with no
     trusted crossing are the exposure band behind the silhouette; the returned
-    images fill them from the bordering background (see _fill_disocclusion,
-    which uses the warped image itself as the structural guide; bands wider
-    than the multiscale threshold are closed coarse-to-fine first) while the
-    masks still report the exposed band.
+    images fill them from the bordering background (see _fill_disocclusion)
+    while the masks still report the exposed band.
     """
     h, w = d.shape
     device = d.device
@@ -755,12 +573,12 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
         grid = torch.stack([gx, gy], -1).unsqueeze(0)        # (1, H, W, 2)
         out = F.grid_sample(image.unsqueeze(0).float(), grid, mode="bilinear",
                             padding_mode="border", align_corners=True)[0]
-        out = _fill_holes(out, valid, picked, guide=out)
+        out = _fill_disocclusion(out, valid, picked)
         outs.append(out.clamp_(0.0, 1.0))
         if aux is not None:
             a = F.grid_sample(aux.unsqueeze(0).float(), grid, mode="bilinear",
                               padding_mode="border", align_corners=True)[0]
-            a = _fill_holes(a, valid, picked)
+            a = _fill_disocclusion(a, valid, picked)
             aux_outs.append(a.clamp_(0.0, 1.0))
     masks = {"left_valid": valid_l, "left_depth": depth_l,
              "right_valid": valid_r, "right_depth": depth_r,

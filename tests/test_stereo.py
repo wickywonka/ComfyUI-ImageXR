@@ -8,7 +8,6 @@ import sys
 import unittest
 import importlib.util
 import math
-from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -384,18 +383,6 @@ class MetricParallaxTest(unittest.TestCase):
             image, z, strength=0.006, focal_px=800.0, baseline_mm=0.0)
         self.assertEqual(meta["parallax"]["mode"], "relative")
 
-    def test_metric_shift_reaches_raised_cap(self):
-        h, w = 96, 128
-        z = torch.full((h, w), 10.0)
-        z[:, : w // 2] = 0.5
-        torch.manual_seed(21)
-        image = torch.rand(3, h, w)
-        _, _, meta = stereo.synthesize_stereo(
-            image, z, focal_px=1000.0, baseline_mm=63.5, screen_distance_m=1.0)
-        cap = stereo.METRIC_MAX_SHIFT_FRAC * min(h, w)
-        self.assertGreater(meta["parallax"]["max_shift_px"], cap * 0.9)
-        self.assertLessEqual(meta["parallax"]["max_shift_px"], cap + 1e-3)
-
     def test_metric_ignores_range_expand(self):
         torch.manual_seed(8)
         h, w = 48, 64
@@ -474,38 +461,6 @@ class MetricParallaxTest(unittest.TestCase):
         self.assertEqual(meta["parallax"]["mode"], "relative")
 
 
-class NearestAxisTest(unittest.TestCase):
-    def test_horizontal_indices(self):
-        valid = torch.tensor([[False, False, True, False, False, True]])
-        lo, dl, hi, dh = stereo._nearest_axis(valid, 1)
-        self.assertEqual(lo.tolist(), [[-1, -1, 2, 2, 2, 5]])
-        self.assertEqual(hi.tolist(), [[2, 2, 2, 5, 5, 5]])
-        self.assertEqual(dl.tolist(), [[6.0, 6.0, 0.0, 1.0, 2.0, 0.0]])
-        self.assertEqual(dh.tolist(), [[2.0, 1.0, 0.0, 2.0, 1.0, 0.0]])
-
-    def test_vertical_axis(self):
-        valid = torch.tensor([[True], [False], [False], [True]])
-        lo, dl, hi, dh = stereo._nearest_axis(valid, 0)
-        self.assertEqual(lo.tolist(), [[0], [0], [0], [3]])
-        self.assertEqual(hi.tolist(), [[0], [3], [3], [3]])
-        self.assertEqual(dl.tolist(), [[0.0], [1.0], [2.0], [0.0]])
-        self.assertEqual(dh.tolist(), [[0.0], [2.0], [1.0], [0.0]])
-
-    def test_all_invalid(self):
-        valid = torch.zeros(3, 4, dtype=torch.bool)
-        lo, dl, hi, dh = stereo._nearest_axis(valid, 1)
-        self.assertEqual(int(lo.max()), -1)
-        self.assertEqual(int(hi.min()), 4)
-        self.assertTrue(bool((dl == 4.0).all()))
-        self.assertTrue(bool((dh == 4.0).all()))
-
-    def test_single_pixel_axis(self):
-        valid = torch.tensor([[True], [False]])
-        lo, dl, hi, dh = stereo._nearest_axis(valid, 1)
-        self.assertEqual(lo.tolist(), [[0], [-1]])
-        self.assertEqual(hi.tolist(), [[0], [1]])
-
-
 class HoleFillTest(unittest.TestCase):
     def test_farther_side_wins(self):
         warped = torch.zeros(3, 1, 6)
@@ -540,68 +495,6 @@ class HoleFillTest(unittest.TestCase):
         out = stereo._fill_disocclusion(warped, valid, depth)
         self.assertTrue(torch.equal(out, warped))
 
-    def test_vertical_only_fill(self):
-        # The hole row has no valid pixel on either side; only the rows above
-        # and below can supply the background.
-        warped = torch.full((3, 3, 3), 0.1)
-        warped[:, 0, :] = 0.9
-        warped[:, 2, :] = 0.9
-        valid = torch.tensor([[True, True, True],
-                              [False, False, False],
-                              [True, True, True]])
-        depth = torch.full((3, 3), 0.2)
-        out = stereo._fill_disocclusion(warped, valid, depth)
-        self.assertTrue(torch.allclose(out[:, 1, :], torch.full((3, 3), 0.9),
-                                       atol=1e-6))
-
-    def test_quad_depth_far_wins(self):
-        # The candidate above is the occluder (nearer, bright); the other three
-        # are background. Only the background may be painted into the hole.
-        warped = torch.full((3, 3, 3), 0.2)
-        warped[:, 0, :] = 1.0
-        valid = torch.tensor([[True, True, True],
-                              [True, False, True],
-                              [True, True, True]])
-        depth = torch.tensor([[0.9, 0.9, 0.9],
-                              [0.1, 0.0, 0.1],
-                              [0.1, 0.1, 0.1]])
-        out = stereo._fill_disocclusion(warped, valid, depth)
-        self.assertTrue(torch.allclose(out[:, 1, 1], torch.full((3,), 0.2),
-                                       atol=1e-6))
-
-    def test_far_candidate_dropped(self):
-        # A side five times farther than the closest one must not pull the
-        # fill; the near side alone closes the band.
-        warped = torch.full((3, 1, 7), 0.5)
-        warped[:, 0, 0] = 0.0
-        warped[:, 0, 6] = 1.0
-        valid = torch.tensor([[True, False, False, False, False, False, True]])
-        depth = torch.full((1, 7), 0.1)
-        out = stereo._fill_disocclusion(warped, valid, depth)
-        self.assertAlmostEqual(float(out[0, 0, 1]), 0.0, places=6)
-        self.assertAlmostEqual(float(out[0, 0, 5]), 1.0, places=6)
-
-    def test_structure_prefers_horizontal(self):
-        # Horizontal bands: the colour only changes between rows, so the fill
-        # must extend along the row. Without the guide the two vertical
-        # candidates pull the result towards their average.
-        rows = torch.tensor([0.0, 0.1, 0.3, 0.9, 1.0])
-        guide = rows.view(1, 5, 1).expand(3, 5, 5).contiguous()
-        warped = guide.clone()
-        valid = torch.ones(5, 5, dtype=torch.bool)
-        valid[2, 2] = False
-        depth = torch.full((5, 5), 0.2)
-        out = stereo._fill_disocclusion(warped, valid, depth, guide=guide)
-        self.assertLess(float(out[0, 2, 2]), 0.37)
-
-    def test_valid_pixels_untouched(self):
-        warped = torch.rand(3, 4, 6)
-        valid = torch.rand(4, 6) > 0.5
-        valid[0, 0] = True
-        depth = torch.rand(4, 6)
-        out = stereo._fill_disocclusion(warped, valid, depth, guide=warped)
-        self.assertTrue(torch.equal(out[:, valid], warped[:, valid]))
-
     def test_warp_fills_hole_with_background(self):
         h, w = 32, 256
         d = torch.zeros(h, w)
@@ -618,57 +511,6 @@ class HoleFillTest(unittest.TestCase):
         # The exposed band sits on the far side; the fill must take that dark
         # background instead of the identity-sampled bright foreground.
         self.assertTrue(bool((left[:, hole] < 0.5).all()))
-
-
-class MultiscaleFillTest(unittest.TestCase):
-    def _scene(self, h=64, w=300, left=100, right=200):
-        warped = torch.full((3, h, w), 1.0)
-        warped[..., :left] = 0.2
-        warped[..., right:] = 0.2
-        valid = torch.ones(h, w, dtype=torch.bool)
-        valid[:, left:right] = False
-        depth = torch.full((h, w), 0.1)
-        return warped, valid, depth
-
-    def test_hole_band_distance(self):
-        valid = torch.ones(9, 9, dtype=torch.bool)
-        valid[:, 3:6] = False
-        band = stereo._hole_band(valid)
-        self.assertEqual(float(band[4, 3]), 1.0)
-        self.assertEqual(float(band[4, 4]), 2.0)
-        self.assertEqual(float(band[0, 0]), 0.0)
-
-    def test_wide_band_routes_to_multiscale(self):
-        warped, valid, depth = self._scene()
-        with mock.patch.object(stereo, "_fill_multiscale",
-                               wraps=stereo._fill_multiscale) as spy:
-            stereo._fill_holes(warped, valid, depth)
-        self.assertTrue(spy.called)
-
-    def test_narrow_band_stays_single_pass(self):
-        warped, valid, depth = self._scene(left=140, right=160)
-        with mock.patch.object(stereo, "_fill_multiscale",
-                               wraps=stereo._fill_multiscale) as spy:
-            stereo._fill_holes(warped, valid, depth)
-        self.assertFalse(spy.called)
-
-    def test_multiscale_fills_wide_band(self):
-        warped, valid, depth = self._scene()
-        out = stereo._fill_holes(warped, valid, depth, guide=warped)
-        want = torch.full((3, 64, 100), 0.2)
-        self.assertTrue(torch.allclose(out[:, :, 100:200], want, atol=1e-5))
-
-    def test_multiscale_matches_single_on_ramp(self):
-        # A linear ramp is reproduced by both paths; the coarse levels must not
-        # shift the result.
-        h, w = 64, 300
-        ramp = torch.linspace(0.0, 1.0, w).view(1, 1, w).expand(3, h, w).contiguous()
-        valid = torch.ones(h, w, dtype=torch.bool)
-        valid[:, 100:200] = False
-        depth = torch.full((h, w), 0.2)
-        single = stereo._fill_disocclusion(ramp, valid, depth, guide=ramp)
-        multi = stereo._fill_holes(ramp, valid, depth, guide=ramp)
-        self.assertTrue(torch.allclose(single, multi, atol=0.05))
 
 
 class AlphaWarpTest(unittest.TestCase):
@@ -768,12 +610,6 @@ class JumpToleranceTest(unittest.TestCase):
         self.assertAlmostEqual(stereo._jump_tolerance(4.0), stereo.ROOT_JUMP_MIN_PX)
         self.assertAlmostEqual(stereo._jump_tolerance(20.0), 5.0)
         self.assertAlmostEqual(stereo._jump_tolerance(1000.0), stereo.ROOT_JUMP_MAX_PX)
-
-    def test_ceiling_covers_hd_metric_shift(self):
-        # 1080p at the metric shift cap must stay under the trust ceiling;
-        # otherwise valid contour ramps are rejected as discontinuities.
-        shift = stereo.METRIC_MAX_SHIFT_FRAC * 1080
-        self.assertLess(stereo._jump_tolerance(shift), stereo.ROOT_JUMP_MAX_PX)
 
     def test_meta_reports_tolerance(self):
         torch.manual_seed(17)

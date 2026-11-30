@@ -461,6 +461,38 @@ class MetricParallaxTest(unittest.TestCase):
         self.assertEqual(meta["parallax"]["mode"], "relative")
 
 
+class NearestAxisTest(unittest.TestCase):
+    def test_horizontal_indices(self):
+        valid = torch.tensor([[False, False, True, False, False, True]])
+        lo, dl, hi, dh = stereo._nearest_axis(valid, 1)
+        self.assertEqual(lo.tolist(), [[-1, -1, 2, 2, 2, 5]])
+        self.assertEqual(hi.tolist(), [[2, 2, 2, 5, 5, 5]])
+        self.assertEqual(dl.tolist(), [[6.0, 6.0, 0.0, 1.0, 2.0, 0.0]])
+        self.assertEqual(dh.tolist(), [[2.0, 1.0, 0.0, 2.0, 1.0, 0.0]])
+
+    def test_vertical_axis(self):
+        valid = torch.tensor([[True], [False], [False], [True]])
+        lo, dl, hi, dh = stereo._nearest_axis(valid, 0)
+        self.assertEqual(lo.tolist(), [[0], [0], [0], [3]])
+        self.assertEqual(hi.tolist(), [[0], [3], [3], [3]])
+        self.assertEqual(dl.tolist(), [[0.0], [1.0], [2.0], [0.0]])
+        self.assertEqual(dh.tolist(), [[0.0], [2.0], [1.0], [0.0]])
+
+    def test_all_invalid(self):
+        valid = torch.zeros(3, 4, dtype=torch.bool)
+        lo, dl, hi, dh = stereo._nearest_axis(valid, 1)
+        self.assertEqual(int(lo.max()), -1)
+        self.assertEqual(int(hi.min()), 4)
+        self.assertTrue(bool((dl == 4.0).all()))
+        self.assertTrue(bool((dh == 4.0).all()))
+
+    def test_single_pixel_axis(self):
+        valid = torch.tensor([[True], [False]])
+        lo, dl, hi, dh = stereo._nearest_axis(valid, 1)
+        self.assertEqual(lo.tolist(), [[0], [-1]])
+        self.assertEqual(hi.tolist(), [[0], [1]])
+
+
 class HoleFillTest(unittest.TestCase):
     def test_farther_side_wins(self):
         warped = torch.zeros(3, 1, 6)

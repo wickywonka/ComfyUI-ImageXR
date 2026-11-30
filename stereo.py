@@ -387,6 +387,33 @@ def _edge_suppress(d: torch.Tensor, width: int = 13) -> torch.Tensor:
     return _gaussian_blur(w, sigma=4.0, kernel_size=width)
 
 
+def _nearest_axis(valid: torch.Tensor, dim: int):
+    """Nearest valid neighbour on both sides of every pixel, along one axis.
+
+    Returns (lo_idx, lo_dist, hi_idx, hi_dist) with the shape of `valid`.
+    lo_idx is -1 where no valid pixel precedes the position; hi_idx is the
+    axis length where none follows. Distances are in pixels (0 on a valid
+    pixel, the axis length when that side has nothing).
+
+    Both scans are cumulative reductions, so the result is independent of any
+    blocking the caller may apply; the whole pass is linear in the pixels.
+    """
+    v = valid.movedim(dim, -1)
+    length = v.shape[-1]
+    pos = torch.arange(length, device=valid.device, dtype=torch.int64).expand_as(v)
+    lo = torch.cummax(torch.where(v, pos, torch.full_like(pos, -1)), dim=-1).values
+    far = torch.full_like(pos, length)
+    # Reverse scan: a forward cummin over the flipped indices keeps the
+    # nearest (smallest original index) valid pixel to the right.
+    hi = torch.cummin(
+        torch.where(v.flip(-1), pos.flip(-1), far), dim=-1
+    ).values.flip(-1)
+    lo_dist = torch.where(lo >= 0, pos - lo, far).to(torch.float32)
+    hi_dist = torch.where(hi < length, hi - pos, far).to(torch.float32)
+    return (lo.movedim(-1, dim), lo_dist.movedim(-1, dim),
+            hi.movedim(-1, dim), hi_dist.movedim(-1, dim))
+
+
 def _fill_disocclusion(warped: torch.Tensor, valid: torch.Tensor,
                        picked_depth: torch.Tensor) -> torch.Tensor:
     """Fill the exposed band from the background that borders it, per row.
@@ -404,19 +431,9 @@ def _fill_disocclusion(warped: torch.Tensor, valid: torch.Tensor,
     h, w = valid.shape
     if w < 2:
         return warped
-    device = warped.device
-    cols = torch.arange(w, device=device).view(1, w).expand(h, w)
-    left_idx = torch.cummax(
-        torch.where(valid, cols, torch.full_like(cols, -1)), dim=1
-    ).values
-    right_idx = torch.cummin(
-        torch.where(valid.flip(1), cols.flip(1), torch.full_like(cols, w)), dim=1
-    ).values.flip(1)
+    left_idx, dist_l, right_idx, dist_r = _nearest_axis(valid, 1)
     has_l = left_idx >= 0
     has_r = right_idx < w
-
-    dist_l = (cols - left_idx).clamp(min=0).float()
-    dist_r = (right_idx - cols).clamp(min=0).float()
     li = left_idx.clamp(0, w - 1)
     ri = right_idx.clamp(0, w - 1)
     cl = torch.gather(warped, 2, li.unsqueeze(0).expand_as(warped))

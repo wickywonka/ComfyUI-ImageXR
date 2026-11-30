@@ -16,9 +16,9 @@ A ready-made workflow (depth estimation + stereo synthesis + VR viewer, with a d
 
 This custom node pack provides four nodes:
 
-- **ImageXR Mono To Depth**: runs depth estimation only and outputs `depth`, `focal_px` (focal length in source-image pixels, 0 when the backend has no camera head) and a colored preview. Only this step calls the depth model.
-- **ImageXR Depth To Stereo**: runs disparity synthesis only and outputs `stereo`, plus optional outputs — `disocclusion_mask` (the band behind the silhouette where neither eye could find a valid source; the stereo images fill the band from the bordering background, and the mask still marks it) and `depth_preview` (the final processed depth used by the warp: hot = near, cool = far, black = invalid). Changing strength or mask re-runs only this node — it never triggers the depth model again.
-- **ImageXR Mono To Stereo**: a merged version of the two steps above, with the same outputs as the split nodes. The split nodes are recommended.
+- **ImageXR Mono To Depth**: runs depth estimation only and outputs `depth` (metric payload for the stereo stage), `depth_preview` (colored raw preview), `depth_normal` (MoGe unit normal, forwarded to the split path) and `normal_preview` (normal-map preview). Only this step calls the depth model.
+- **ImageXR Depth To Stereo**: runs disparity synthesis only and outputs `stereo` plus `depth_preview` (the final processed depth used by the warp: hot = near, cool = far, black = invalid). Changing strength or mask re-runs only this node — it never triggers the depth model again.
+- **ImageXR Mono To Stereo**: a merged convenience wrapper that estimates depth and synthesizes the stereo pair in one shot, with the same inputs as the split path. It outputs `stereo` and `depth` (the raw color depth preview). The split nodes are recommended.
 The split path (Mono To Depth → Depth To Stereo) also forwards the normal through the new `depth_normal` DepthSocket output (ignored by other backends).
 - **MoGe normal map**: the MoGe-3 estimator also returns a per-pixel unit normal (H, W, 3) and now uses it to sharpen silhouette transitions in the warp; visible via the DepthResult normal field (ignored by other backends).
 - **range_expand toggle** (ImageXR Mono To Stereo / Depth To Stereo): turns the range-expansion + center-bias preparation (it amplifies the near side and compresses the far disparity) on/off. Default on (uses the traditional pop-out chain). Turn it off to skip that stage and feed the percentile-normalized depth (plus optional normal fusion) directly to the warp.
@@ -54,8 +54,8 @@ Weights are placed in `ComfyUI/models/depth/`.
 | Depth Pro 2 FOV | `depthpro2-fov-*.pt` | 94 MB | Focal estimation aid; auto-detected and not listed in the dropdown |
 | MoGe 3 vitl | `moge-3-vitl-*.pt` | 1.5 GB | Requires moge + flex_gemm |
 | MoGe 3 vitg | `moge-3-vitg-*.pt` | 5.0 GB | Requires moge + flex_gemm |
-| DA3Mono-Large | `da3mono-large-*.safetensors` | 1.3 GB | Requires depth-anything-3 (no camera head, focal unavailable) |
-| PXDepth Large | `pxdepth-*.pt` | 2.7 GB | Requires pxdepth + utils3d (relative depth, focal unavailable; the library itself is unlicensed — see the note below) |
+| DA3Mono-Large | `da3mono-large-*.safetensors` | 1.3 GB | Requires depth-anything-3 (scale-free depth) |
+| PXDepth Large | `pxdepth-*.pt` | 2.7 GB | Requires pxdepth + utils3d (relative depth; the library itself is unlicensed — see the note below) |
 
 **Download links**
 

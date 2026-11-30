@@ -108,8 +108,6 @@ class DA3Estimator(DepthEstimator):
 
         return DepthResult(
             depth=depth,
-            focallength_px=None,   # DA3Mono has no camera head; no focal available
-            inverse_depth=None,
         )
 
     def release(self) -> None:

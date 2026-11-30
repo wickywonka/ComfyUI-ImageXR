@@ -110,8 +110,6 @@ class PXDepthEstimator(DepthEstimator):
 
         return DepthResult(
             depth=depth,
-            focallength_px=None,
-            inverse_depth=None,
         )
 
     def release(self) -> None:

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import math
-
 import torch
 import torch.nn.functional as F
 
@@ -96,8 +94,7 @@ def _percentile_depth_and_range(z: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     jagged contour or an amplified disocclusion halo. Subject relief is added
     separately as a feathered high-pass (relief_from_depth), not by re-banding.
 
-    The (lo, hi) pair is the affine map's log-depth range. Callers that need
-    metric depth back (focal-length parallax) invert src = lo + d*(hi-lo).
+    The (lo, hi) pair is the affine map's log-depth range.
     """
     src = -torch.log(z)
     q = torch.tensor([0.01, 0.98], device=z.device)

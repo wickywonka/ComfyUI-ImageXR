@@ -98,23 +98,12 @@ class MoGeEstimator(DepthEstimator):
 
         output = model.infer(x, **infer_kwargs)
         depth = output["depth"]
-        intrinsics = output.get("intrinsics")
-
-        focal_px = None
-        if intrinsics is not None:
-            # intrinsics are normalized (focal in half-diagonal units); convert to px.
-            fx = float(intrinsics[0, 0])
-            _, w = depth.shape[-2:]
-            fov_x = 2.0 * math.atan(0.5 / max(fx, 1e-9))
-            focal_px = (w / 2.0) / math.tan(fov_x / 2.0)
 
         normal = output.get("normal")
         if normal is not None:
             normal = torch.nan_to_num(normal.float().cpu())
         return DepthResult(
             depth=depth.float().cpu(),
-            focallength_px=focal_px,
-            inverse_depth=None,
             normal=normal,
         )
 

@@ -145,10 +145,10 @@ def _model_combo():
 def _estimate_depth_impl(rgb, model, pixels_mp):
     """Estimate metric depth for one (3, H, W) CPU image.
 
-    Returns (depth (H, W) float32 CPU with inf for invalid pixels, focal_px | None,
-    normal (H, W, 3) or None). The image is downscaled to the pixel budget only for
-    the depth-estimation stage; the returned depth is restored to the source
-    resolution so the parallax stage keeps the original image.
+    Returns (depth (H, W) float32 CPU with inf for invalid pixels,
+    normal (H, W, 3) or None). The image is downscaled to the pixel budget only
+    for the depth-estimation stage; the returned depth is restored to the
+    source resolution so the parallax stage keeps the original image.
     """
     h, w = rgb.shape[1], rgb.shape[2]
     work_size = _depth_work_size(h, w, pixels_mp)
@@ -162,11 +162,6 @@ def _estimate_depth_impl(rgb, model, pixels_mp):
         work_rgb = rgb
     result = create_estimator(model).predict(work_rgb)
     depth = result.depth
-    focal = result.focallength_px
-    if focal is not None and work_size is not None:
-        # The estimator reports focal for the downscaled input; scale it to the
-        # source resolution so the pixel disparity stays resolution-correct.
-        focal = focal * (w / float(work_size[1]))
     if (depth.shape[-2], depth.shape[-1]) != (h, w):
         # Restore to the original resolution, preserving non-finite (invalid)
         # pixels as inf instead of letting inf blend into neighbouring pixels.
@@ -189,11 +184,11 @@ def _estimate_depth_impl(rgb, model, pixels_mp):
         )[0].permute(1, 2, 0)
         # 双线性插值会混合相邻方向、损失单位长度，重新归一化。
         normal = normal / normal.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-    return depth, focal, normal
+    return depth, normal
 
 
 def _status_extra(meta):
-    """Compact consistency/hole note for the status line and the optional mask."""
+    """Compact consistency/hole note for the status line."""
     c = meta.get("consistency")
     if not c:
         return ""
@@ -202,13 +197,6 @@ def _status_extra(meta):
         note += f" · hole {c['hole_pct']:.1f}%"
     return note
 
-
-def _disocclusion_mask(meta):
-    """(1, H, W) float mask: 1.0 = exposed region behind the silhouette."""
-    hole = meta.get("disocclusion")
-    if hole is None:
-        return None
-    return hole.float().unsqueeze(0)
 
 
 def _synthesize_stereo(image, depth, mask, strength, normal=None,
@@ -269,8 +257,8 @@ def _synthesize_stereo(image, depth, mask, strength, normal=None,
             alpha=image_alpha if alpha_composite else None,
         )
     if alpha_composite:
-        alpha_l = meta["alpha_left"].unsqueeze(0).cpu()
-        alpha_r = meta["alpha_right"].unsqueeze(0).cpu()
+        alpha_l = meta["alpha_left"].cpu()
+        alpha_r = meta["alpha_right"].cpu()
         stereo = torch.cat([
             torch.cat([left, alpha_l], dim=0),
             torch.cat([right, alpha_r], dim=0),
@@ -334,13 +322,6 @@ class ImageXR_MonoToDepth(io.ComfyNode):
                     tooltip="Normal map preview (RGB = normal*0.5+0.5): front-facing = blue. "
                             "Black when the backend has no normals.",
                 ),
-                io.Float.Output(
-                    "focal_px",
-                    display_name="Focal (px)",
-                    tooltip="Focal length in source-image pixels, or 0 when the backend "
-                            "has no camera head. Connect to ImageXR Depth To Stereo to "
-                            "enable metric parallax (with a baseline).",
-                ),
             ],
         )
 
@@ -357,16 +338,14 @@ class ImageXR_MonoToDepth(io.ComfyNode):
         batch = image[:1]
         h, w = batch.shape[1], batch.shape[2]
         rgb = batch[0][..., :3].permute(2, 0, 1).float()
-        depth, focal, normal = _estimate_depth_impl(rgb, model, pixels_mp)
+        depth, normal = _estimate_depth_impl(rgb, model, pixels_mp)
         depth_img = _depth_preview(depth)
-        focal_txt = f"f={focal:.0f}px" if focal else "f=—"
-        status = f"{model} · {w}x{h} · {focal_txt}"
+        status = f"{model} · {w}x{h}"
         if normal is not None:
             status += " · normal"
         normal_img = _normal_preview(normal, h, w)
         return io.NodeOutput(
             depth, _img(depth_img), normal, _img(normal_img),
-            float(focal) if focal else 0.0,
             ui=ui.PreviewText(status),
         )
 
@@ -431,12 +410,6 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                     "stereo",
                     tooltip="Side-by-side left/right pair. Connect to ImageXR VR Viewer.",
                 ),
-                io.Mask.Output(
-                    "disocclusion_mask",
-                    tooltip="Exposed band behind the silhouette: 1.0 = no valid source found. "
-                            "The stereo images fill this band from the bordering background; "
-                            "the mask still reports where the band is.",
-                ),
                 io.Image.Output(
                     "depth_preview",
                     display_name="Final Depth Preview",
@@ -463,11 +436,10 @@ class ImageXR_DepthToStereo(io.ComfyNode):
         status = f"strength {strength:.3f} · conv {meta['convergence']:.2f}(auto) · far {meta['max_depth_m']:.1f}m(auto)"
         if meta["alpha_composite"]:
             status += " · alpha"
-        mask_out = _disocclusion_mask(meta)
         invalid = ~torch.isfinite(depth)
         depth_preview = _processed_depth_preview(meta["final_depth"], invalid).cpu()
         return io.NodeOutput(
-            _img(stereo), mask_out, _img(depth_preview),
+            _img(stereo), _img(depth_preview),
             ui=ui.PreviewText(status + _status_extra(meta)),
         )
 
@@ -559,15 +531,14 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         batch = image[:1]
         h, w = batch.shape[1], batch.shape[2]
         rgb = batch[0][..., :3].permute(2, 0, 1).float()
-        depth, focal, normal = _estimate_depth_impl(rgb, model, pixels_mp)
+        depth, normal = _estimate_depth_impl(rgb, model, pixels_mp)
         stereo, meta = _synthesize_stereo(batch, depth, mask, strength,
                                          normal=normal,
                                          depth_processing=(depth_processing != "off"),
                                          range_expand=(range_expand != "off"))
         depth_img = _depth_preview(depth)
 
-        focal_txt = f"f={focal:.0f}px" if focal else "f=—"
-        status = f"{model} · {w}x{h} · {focal_txt} · strength {strength:.3f} · conv {meta['convergence']:.2f}(auto) · far {meta['max_depth_m']:.1f}m(auto)"
+        status = f"{model} · {w}x{h} · strength {strength:.3f} · conv {meta['convergence']:.2f}(auto) · far {meta['max_depth_m']:.1f}m(auto)"
         if meta["alpha_composite"]:
             status += " · alpha"
         return io.NodeOutput(
@@ -609,8 +580,8 @@ class ImageXR_VR_Viewer(io.ComfyNode):
 
         out_dir = os.path.join(folder_paths.get_output_directory(), LATEST_DIR)
         os.makedirs(out_dir, exist_ok=True)
-        left_file = _save_png(lb, os.path.join(out_dir, "left.png"))
-        right_file = _save_png(rb, os.path.join(out_dir, "right.png"))
+        _save_png(lb, os.path.join(out_dir, "left.png"))
+        _save_png(rb, os.path.join(out_dir, "right.png"))
 
         # 平板预览：在汇合缝隙处加一条黑色分隔线，把硬切变成刻意的分界
         # (VR 配对图 left/right.png 保留原始无缝内容)
@@ -620,12 +591,7 @@ class ImageXR_VR_Viewer(io.ComfyNode):
         if n_ch == 4:
             divider[3] = 1.0
         stereo_preview = torch.cat([lb, divider, rb], dim=2)
-        stereo_file = _save_png(stereo_preview, os.path.join(out_dir, "stereo.png"))
+        _save_png(stereo_preview, os.path.join(out_dir, "stereo.png"))
 
         status = f"{w}x{h} · VR pair in output/{LATEST_DIR}"
-        return io.NodeOutput(ui={
-            "left_file": [left_file],
-            "right_file": [right_file],
-            "stereo_file": [stereo_file],
-            "status": [status],
-        })
+        return io.NodeOutput(ui={"status": [status]})

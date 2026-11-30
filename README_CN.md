@@ -16,9 +16,9 @@
 
 本自定义节点提供四个节点：
 
-- **ImageXR Mono To Depth**：仅执行深度估计，输出 `depth`、`focal_px`（源图像像素单位的焦距，无相机头时为 0）与彩色预览图。只有这一步会调用深度模型。
-- **ImageXR Depth To Stereo**：仅执行视差合成，输出 `stereo`（以及可选的 `disocclusion_mask` 输出 — 剪影背后两个眼睛都找不到有效来源的区域，`stereo` 已用相邻背景颜色填充该带，mask 仍保留位置 — 和 `depth_preview` 输出 — warp 实际使用的最终处理后的深度预览，热色 = 近，冷色 = 远，黑色 = 无效）。修改 strength 或 mask 时仅重跑此节点，不会再触发深度模型。
-- **ImageXR Mono To Stereo**：上述两步的合并版本，输出与拆分节点一致。建议使用拆分节点。
+- **ImageXR Mono To Depth**：仅执行深度估计，输出 `depth`（立体合成用的度量深度数据）、`depth_preview`（彩色预览）、`depth_normal`（MoGe 逐像素单位法线，供拆分路径转发）与 `normal_preview`（法线预览）。只有这一步会调用深度模型。
+- **ImageXR Depth To Stereo**：仅执行视差合成，输出 `stereo` 与 `depth_preview`（warp 实际使用的最终处理后的深度预览：热色 = 近，冷色 = 远，黑色 = 无效）。修改 strength 或 mask 时仅重跑此节点，不会再触发深度模型。
+- **ImageXR Mono To Stereo**：上述两步的合并便捷包装，输入与拆分路径一致，输出 `stereo` 与 `depth`（彩色深度预览）。建议使用拆分节点。
 - **MoGe 法线图**：MoGe-3 也返回逐像素单元法线（H, W, 3),现已用于拧紧扭转边界，并通过 DepthResult.normal 暴露（其他后端忽略）。
 - **ImageXR VR Viewer**：必需的输出节点。预览并排立体图，将左右眼图像保存至 `output/imagexr/latest/`，并提供「Web XR」按钮。
 
@@ -51,8 +51,8 @@
 | Depth Pro 2 FOV | `depthpro2-fov-*.pt` | 94 MB | 焦距估计辅助，自动识别且不列入下拉 |
 | MoGe 3 vitl | `moge-3-vitl-*.pt` | 1.5 GB | 需 moge + flex_gemm |
 | MoGe 3 vitg | `moge-3-vitg-*.pt` | 5.0 GB | 需 moge + flex_gemm |
-| DA3Mono-Large | `da3mono-large-*.safetensors` | 1.3 GB | 需 depth-anything-3（无相机头，focal 不可用） |
-| PXDepth Large | `pxdepth-*.pt` | 2.7 GB | 需 pxdepth + utils3d（相对深度，focal 不可用；库本身无许可证，见下方说明） |
+| DA3Mono-Large | `da3mono-large-*.safetensors` | 1.3 GB | 需 depth-anything-3（相对深度） |
+| PXDepth Large | `pxdepth-*.pt` | 2.7 GB | 需 pxdepth + utils3d（相对深度；库本身无许可证，见下方说明） |
 
 **下载地址**
 

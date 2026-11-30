@@ -31,14 +31,9 @@ class DepthResult:
 
     depth: (H, W) float32 on CPU, meters along the optical axis. Pixels with no
     finite estimate (e.g. sky) may carry inf/NaN; consumers must clamp.
-    focallength_px: focal length in input pixels (both axes), or None if the
-    estimator has no focal information and depth is scale-free.
-    inverse_depth: (H, W) focal-normalized inverse depth, or None.
     """
 
     depth: torch.Tensor
-    focallength_px: Optional[float]
-    inverse_depth: Optional[torch.Tensor] = None
     normal: Optional[torch.Tensor] = None  # (H, W, 3) unit normal, or None when unavailable
 
 

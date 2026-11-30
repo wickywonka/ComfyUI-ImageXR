@@ -114,13 +114,8 @@ class DepthPro2Estimator(DepthEstimator):
 
         pred = model.infer(x, f_px=f_px)
         depth = pred["depth"]
-        focal = pred["focallength_px"]
         return DepthResult(
             depth=depth.float().cpu() if depth is not None else torch.empty(0),
-            focallength_px=float(focal) if focal is not None else None,
-            inverse_depth=pred["inverse_depth"].float().cpu()
-            if pred["inverse_depth"] is not None
-            else None,
         )
 
     def release(self) -> None:

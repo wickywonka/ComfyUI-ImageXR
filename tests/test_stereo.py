@@ -384,6 +384,18 @@ class MetricParallaxTest(unittest.TestCase):
             image, z, strength=0.006, focal_px=800.0, baseline_mm=0.0)
         self.assertEqual(meta["parallax"]["mode"], "relative")
 
+    def test_metric_shift_reaches_raised_cap(self):
+        h, w = 96, 128
+        z = torch.full((h, w), 10.0)
+        z[:, : w // 2] = 0.5
+        torch.manual_seed(21)
+        image = torch.rand(3, h, w)
+        _, _, meta = stereo.synthesize_stereo(
+            image, z, focal_px=1000.0, baseline_mm=63.5, screen_distance_m=1.0)
+        cap = stereo.METRIC_MAX_SHIFT_FRAC * min(h, w)
+        self.assertGreater(meta["parallax"]["max_shift_px"], cap * 0.9)
+        self.assertLessEqual(meta["parallax"]["max_shift_px"], cap + 1e-3)
+
     def test_metric_ignores_range_expand(self):
         torch.manual_seed(8)
         h, w = 48, 64
@@ -557,19 +569,17 @@ class HoleFillTest(unittest.TestCase):
         self.assertTrue(torch.allclose(out[:, 1, 1], torch.full((3,), 0.2),
                                        atol=1e-6))
 
-    def test_flat_guide_uses_nearest(self):
-        # Flat neighbourhood: the nearest side wins outright, so a distant
-        # bright pixel cannot bleed into the band.
+    def test_far_candidate_dropped(self):
+        # A side five times farther than the closest one must not pull the
+        # fill; the near side alone closes the band.
         warped = torch.full((3, 1, 7), 0.5)
         warped[:, 0, 0] = 0.0
         warped[:, 0, 6] = 1.0
         valid = torch.tensor([[True, False, False, False, False, False, True]])
         depth = torch.full((1, 7), 0.1)
-        guide = torch.full((3, 1, 7), 0.5)
-        out = stereo._fill_disocclusion(warped, valid, depth, guide=guide)
+        out = stereo._fill_disocclusion(warped, valid, depth)
         self.assertAlmostEqual(float(out[0, 0, 1]), 0.0, places=6)
-        out_plain = stereo._fill_disocclusion(warped, valid, depth)
-        self.assertGreater(float(out_plain[0, 0, 1]), 0.1)
+        self.assertAlmostEqual(float(out[0, 0, 5]), 1.0, places=6)
 
     def test_structure_prefers_horizontal(self):
         # Horizontal bands: the colour only changes between rows, so the fill
@@ -758,6 +768,12 @@ class JumpToleranceTest(unittest.TestCase):
         self.assertAlmostEqual(stereo._jump_tolerance(4.0), stereo.ROOT_JUMP_MIN_PX)
         self.assertAlmostEqual(stereo._jump_tolerance(20.0), 5.0)
         self.assertAlmostEqual(stereo._jump_tolerance(1000.0), stereo.ROOT_JUMP_MAX_PX)
+
+    def test_ceiling_covers_hd_metric_shift(self):
+        # 1080p at the metric shift cap must stay under the trust ceiling;
+        # otherwise valid contour ramps are rejected as discontinuities.
+        shift = stereo.METRIC_MAX_SHIFT_FRAC * 1080
+        self.assertLess(stereo._jump_tolerance(shift), stereo.ROOT_JUMP_MAX_PX)
 
     def test_meta_reports_tolerance(self):
         torch.manual_seed(17)

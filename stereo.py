@@ -51,8 +51,10 @@ NORMAL_RELIEF_SIGN = 1.0
 DEPTH_RELIEF_GAIN = 0.6
 
 # 度量视差安全上限：focal + baseline 模式下，单眼位移不超过图像较短边的该比例。
-# 深度异常值（近端尖峰）会让 f*B/z 爆掉扫描宽度，必须限幅。隐藏常量。
-METRIC_MAX_SHIFT_FRAC = 0.02
+# 深度异常值（近端尖峰）会让 f*B/z 爆掉扫描宽度，必须限幅。上限放宽受填充
+# 能力托底：四向 + 结构引导 + 多尺度填充能处理比单行插值更宽的暴露带。
+# 隐藏常量。
+METRIC_MAX_SHIFT_FRAC = 0.04
 
 # warp 分块元素预算：单块扫描的 行 × 列 × 扫描宽度 上限。按元素而不是
 # 列数分块，强视差/高分辨率下峰值显存不会失控。隐藏常量。
@@ -63,25 +65,27 @@ WARP_BLOCK_ELEMENTS = 8 << 20
 # 前景颜色渗入孔洞。隐藏常量。
 HOLE_FILL_BLEND_DEPTH = 0.05
 
-# 结构引导：平滑后的颜色梯度能量低于该值时视为平坦，填充退化为最近候选，
-# 避免把四个方向的颜色平均成模糊带。梯度平滑尺度（像素）控制方向判定的
-# 空间支持范围。隐藏常量。
-HOLE_FILL_FLAT_EPS = 0.03
+# 结构引导：平滑后的颜色梯度能量相对该参考值归一，梯度大的一轴（与延拓
+# 方向正交的结构）权重被压低。只影响多侧候选的加权，不会把候选降为零。
+# 隐藏常量。
+HOLE_FILL_STRUCT_REF = 0.03
 HOLE_FILL_STRUCT_SIGMA = 2.0
 
-# 多尺度填充：孔洞带宽（八向最近有效像素的最小距离）超过该像素数时启用
-# 金字塔。先把宽孔洞在半分辨率上闭合，再逐层上采样修正，避免一条长带
-# 只剩线性渐变。层级数受控于图像最小边。隐藏常量。
-HOLE_FILL_MULTISCALE_BAND_PX = 40.0
+# 多尺度填充：孔洞带宽（四向最近有效像素的最小距离，约等于宽度的一半）
+# 超过该像素数时启用金字塔。先把宽孔洞在半分辨率上闭合，再逐层上采样修正，
+# 避免一条长带只剩线性渐变。层级数受控于图像最小边。隐藏常量。
+HOLE_FILL_MULTISCALE_BAND_PX = 20.0
 HOLE_FILL_MULTISCALE_LEVELS = 3
 
 # 可信交点判断线：相邻采样列的单眼位移差超过该像素数时，视为跨越深度断层的
 # 虚假交点（线性插值无法跨过跳变）。判断线随全场最大位移缩放：
-# 0.25 × max|a|，下限 2 px（小图/弱效果保持原行为），上限 8 px（大图/强效果
-# 避免把合法轮廓斜坡误判为断层）。隐藏常量。
+# 0.25 × max|a|，下限 2 px（小图/弱效果保持原行为），上限 16 px（大图/强效果
+# 避免把合法轮廓斜坡误判为断层）。上限必须与 METRIC_MAX_SHIFT_FRAC 同步：
+# 位移上限 4% 时 4K 短边对应约 86 px，0.25 系数给出 21 px，过小的上限会把
+# 合法斜坡整片拒绝。隐藏常量。
 ROOT_JUMP_FRAC = 0.25
 ROOT_JUMP_MIN_PX = 2.0
-ROOT_JUMP_MAX_PX = 8.0
+ROOT_JUMP_MAX_PX = 16.0
 
 # 挖空预算：整张图被拒绝的比例超过该值时，把判断线放宽一倍重扫一次，
 # 避免噪点深度整片被填。只放宽、不全部信任（全部信任会让假交点重新回来）。
@@ -325,10 +329,11 @@ def _edge_fade(w: int, device) -> torch.Tensor:
 def _jump_tolerance(max_shift_px: float) -> float:
     """Trust line for the crossing scan, scaled by the largest shift on screen.
 
-    25% of the maximum shift, clamped to 2-8 px. The floor keeps small images
+    25% of the maximum shift, clamped to 2-16 px. The floor keeps small images
     and weak parallax at the old behavior; the ceiling stops a high-resolution
     or strong-parallax frame from rejecting valid contour ramps as
-    discontinuities.
+    discontinuities, and it is raised together with METRIC_MAX_SHIFT_FRAC so
+    the two limits stay in step.
     """
     return min(max(ROOT_JUMP_FRAC * float(max_shift_px), ROOT_JUMP_MIN_PX),
                ROOT_JUMP_MAX_PX)
@@ -462,10 +467,10 @@ def _fill_disocclusion(warped: torch.Tensor, valid: torch.Tensor,
 
     guide (C, H, W) is the warped image itself when available. Its gradient
     energy weights the four directions, so the band extends along the local
-    structure instead of always along the row; where the neighbourhood is flat
-    the nearest candidate wins outright instead of averaging four equal
-    colours into a smear. alpha and other auxiliary channels pass guide=None
-    and keep the plain four-way blend.
+    structure instead of always along the row. Sides farther than twice the
+    closest one are dropped, so a band closed by its near side is not pulled
+    towards a distant colour. alpha and other auxiliary channels pass
+    guide=None and keep the plain distance blend.
 
     Returns a new (C, H, W) tensor; `valid` and `picked_depth` are (H, W),
     `picked_depth` nearer = 1.
@@ -498,22 +503,21 @@ def _fill_disocclusion(warped: torch.Tensor, valid: torch.Tensor,
     keep_c = avail & (depths - anchor.unsqueeze(0) <= HOLE_FILL_BLEND_DEPTH)
 
     weights = keep_c.to(dists.dtype) / (dists + 1.0)
-    flat = None
+    # Drop the sides that sit far beyond the closest one: a band closed by the
+    # near side must not be pulled towards a distant colour, and a 4x4 hole
+    # keeps all four sides while a row-wide band keeps only the rows.
+    d_near = torch.where(keep_c, dists, torch.full_like(dists, float("inf"))).min(0).values
+    weights = torch.where(dists <= d_near.unsqueeze(0) * 2.0 + 1.0, weights,
+                          torch.zeros_like(weights))
+
     if guide is not None:
         ex, ey = _structural_energy(guide, valid)
-        w_h = (1.0 / (1.0 + ex / HOLE_FILL_FLAT_EPS)).unsqueeze(0)
-        w_v = (1.0 / (1.0 + ey / HOLE_FILL_FLAT_EPS)).unsqueeze(0)
+        w_h = (1.0 / (1.0 + ex / HOLE_FILL_STRUCT_REF)).unsqueeze(0)
+        w_v = (1.0 / (1.0 + ey / HOLE_FILL_STRUCT_REF)).unsqueeze(0)
         weights = torch.cat([weights[:2] * w_h, weights[2:] * w_v], dim=0)
-        flat = torch.maximum(ex, ey) <= HOLE_FILL_FLAT_EPS
 
     den = weights.sum(0)
-    near_id = None
-    if flat is not None:
-        near_id = torch.where(keep_c, dists,
-                              torch.full_like(dists, float("inf"))).argmin(0)
-
     blended = torch.zeros_like(warped)
-    nearest = torch.zeros_like(warped)
     for k in range(4):
         idx = idxs[k].clamp(0, clamp_max[k])
         if gather_dims[k] == 2:
@@ -521,14 +525,8 @@ def _fill_disocclusion(warped: torch.Tensor, valid: torch.Tensor,
         else:
             col = torch.gather(warped, 1, idx.unsqueeze(0).expand_as(warped))
         blended += col * weights[k].unsqueeze(0)
-        if near_id is not None:
-            nearest = torch.where((near_id == k).unsqueeze(0), col, nearest)
 
-    fill = torch.where(den.unsqueeze(0) > 1e-8,
-                       blended / den.clamp(min=1e-8).unsqueeze(0),
-                       nearest)
-    if flat is not None:
-        fill = torch.where(flat.unsqueeze(0), nearest, fill)
+    fill = blended / den.clamp(min=1e-8).unsqueeze(0)
     untouched = (valid | ~avail.any(0)).unsqueeze(0)
     return torch.where(untouched, warped, fill)
 
@@ -661,8 +659,8 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     its negation, as with the strength path.
 
     The trust line for rejecting false crossings scales with the largest shift
-    (2-8 px). If the gate leaves more than HOLE_BUDGET_FRAC of the image as
-    holes, the line is relaxed once (doubled, capped at 8 px) and the scan is
+    (2-16 px). If the gate leaves more than HOLE_BUDGET_FRAC of the image as
+    holes, the line is relaxed once (doubled, capped at 16 px) and the scan is
     repeated; the effective values are reported in masks["jump_tol_px"] and
     masks["jump_tol_relaxed"].
 

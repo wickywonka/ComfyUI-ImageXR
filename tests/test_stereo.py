@@ -622,5 +622,22 @@ class JumpToleranceTest(unittest.TestCase):
         self.assertLess(meta["consistency"]["hole_pct"], 20.0)
 
 
+class WarpBlockBudgetTest(unittest.TestCase):
+    def test_element_budget_shrinks_rows(self):
+        h, w = 512, 1024
+        a = torch.zeros(h, w)
+        a[:64] = 40.0
+        budget = 1 << 20
+        r1, reach = stereo._scan_block_rows(h, w, 0, a, h, budget)
+        scan_width = 2 * reach + 1
+        self.assertGreaterEqual(r1, 1)
+        self.assertLessEqual(r1 * w * scan_width, budget)
+
+    def test_small_shift_keeps_column_budget(self):
+        a = torch.zeros(512, 1024)
+        r1, _ = stereo._scan_block_rows(512, 1024, 0, a, 100, 1 << 20)
+        self.assertEqual(r1, 100)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

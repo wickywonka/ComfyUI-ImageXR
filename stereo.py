@@ -59,6 +59,10 @@ DEPTH_RELIEF_GAIN = 0.6
 # 深度异常值（近端尖峰）会让 f*B/z 爆掉扫描宽度，必须限幅。隐藏常量。
 METRIC_MAX_SHIFT_FRAC = 0.02
 
+# warp 分块元素预算：单块扫描的 行 × 列 × 扫描宽度 上限。按元素而不是
+# 列数分块，强视差/高分辨率下峰值显存不会失控。隐藏常量。
+WARP_BLOCK_ELEMENTS = 8 << 20
+
 # 遮挡孔洞填充：两侧有效像素的拾取深度差不超过该值（归一化单位）时视为同一层，
 # 按距离混合；否则只取更远（背景）的一侧，避免前景颜色渗入孔洞。隐藏常量。
 HOLE_FILL_BLEND_DEPTH = 0.05
@@ -436,6 +440,28 @@ def _fill_disocclusion(warped: torch.Tensor, valid: torch.Tensor,
     return torch.where(keep, warped, fill)
 
 
+def _scan_block_rows(h: int, w: int, r0: int, a: torch.Tensor,
+                     max_rows: int,
+                     element_budget: int = WARP_BLOCK_ELEMENTS) -> tuple[int, int]:
+    """Rows and scan reach for one warp block, bounded by element count.
+
+    The row count starts from the column budget (`max_rows`); when the scan
+    width T grows, the block shrinks so hb*w*T stays under element_budget.
+    The reach is recomputed for the shrunk block, so it still covers every
+    crossing while keeping the peak tensor size bounded.
+    """
+    r1 = min(r0 + max_rows, h)
+    block_max = float(a[r0:r1].abs().max().item())
+    reach = int(block_max) + 2
+    T = 2 * reach + 1
+    allowed = max(1, element_budget // max(w * T, 1))
+    if r1 - r0 > allowed:
+        r1 = r0 + allowed
+        block_max = float(a[r0:r1].abs().max().item())
+        reach = int(block_max) + 2
+    return r1, reach
+
+
 def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
                conv: float, edgeW: torch.Tensor, chunk_rows: int | None = None,
                edge_map: torch.Tensor | None = None,
@@ -512,14 +538,12 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
             # the reported value matches the scan that produced the result.
             jump_tol = min(jump_tol * HOLE_BUDGET_RELAX, ROOT_JUMP_MAX_PX)
             jump_relaxed = True
-        for r0 in range(0, h, chunk_rows):
-            r1 = min(r0 + chunk_rows, h)
+        r0 = 0
+        while r0 < h:
+            # Rows are capped by both the column budget and hb*w*T element
+            # budget; the reach is recomputed when the block shrinks.
+            r1, reach = _scan_block_rows(h, w, r0, a, chunk_rows)
             hb = r1 - r0
-            # Per-block scan width: a crossing satisfies |t| <= max|a| in the block,
-            # so the block's own max offset covers every crossing. Same result as a
-            # global reach (up to ~1e-6 float rounding), without paying the worst
-            # row's width everywhere.
-            reach = int(a[r0:r1].abs().max().item()) + 2
             T = 2 * reach + 1
             ti = torch.arange(-reach, reach + 1, device=device)   # long (indexing)
             t = ti.float()                                        # float (e math)
@@ -532,6 +556,7 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
                 off_src, d_src, t, reach, w, u, jump_tol)
             x_final_r[r0:r1], valid_r[r0:r1], depth_r[r0:r1] = _scan_eye(
                 -off_src, d_src, t, reach, w, u, jump_tol)
+            r0 = r1
 
         # Hole budget: if the gate rejected too much of the image, relax the
         # line once instead of trusting every crossing (which brings the fake

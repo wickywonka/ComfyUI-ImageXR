@@ -527,6 +527,70 @@ class HoleFillTest(unittest.TestCase):
         out = stereo._fill_disocclusion(warped, valid, depth)
         self.assertTrue(torch.equal(out, warped))
 
+    def test_vertical_only_fill(self):
+        # The hole row has no valid pixel on either side; only the rows above
+        # and below can supply the background.
+        warped = torch.full((3, 3, 3), 0.1)
+        warped[:, 0, :] = 0.9
+        warped[:, 2, :] = 0.9
+        valid = torch.tensor([[True, True, True],
+                              [False, False, False],
+                              [True, True, True]])
+        depth = torch.full((3, 3), 0.2)
+        out = stereo._fill_disocclusion(warped, valid, depth)
+        self.assertTrue(torch.allclose(out[:, 1, :], torch.full((3, 3), 0.9),
+                                       atol=1e-6))
+
+    def test_quad_depth_far_wins(self):
+        # The candidate above is the occluder (nearer, bright); the other three
+        # are background. Only the background may be painted into the hole.
+        warped = torch.full((3, 3, 3), 0.2)
+        warped[:, 0, :] = 1.0
+        valid = torch.tensor([[True, True, True],
+                              [True, False, True],
+                              [True, True, True]])
+        depth = torch.tensor([[0.9, 0.9, 0.9],
+                              [0.1, 0.0, 0.1],
+                              [0.1, 0.1, 0.1]])
+        out = stereo._fill_disocclusion(warped, valid, depth)
+        self.assertTrue(torch.allclose(out[:, 1, 1], torch.full((3,), 0.2),
+                                       atol=1e-6))
+
+    def test_flat_guide_uses_nearest(self):
+        # Flat neighbourhood: the nearest side wins outright, so a distant
+        # bright pixel cannot bleed into the band.
+        warped = torch.full((3, 1, 7), 0.5)
+        warped[:, 0, 0] = 0.0
+        warped[:, 0, 6] = 1.0
+        valid = torch.tensor([[True, False, False, False, False, False, True]])
+        depth = torch.full((1, 7), 0.1)
+        guide = torch.full((3, 1, 7), 0.5)
+        out = stereo._fill_disocclusion(warped, valid, depth, guide=guide)
+        self.assertAlmostEqual(float(out[0, 0, 1]), 0.0, places=6)
+        out_plain = stereo._fill_disocclusion(warped, valid, depth)
+        self.assertGreater(float(out_plain[0, 0, 1]), 0.1)
+
+    def test_structure_prefers_horizontal(self):
+        # Horizontal bands: the colour only changes between rows, so the fill
+        # must extend along the row. Without the guide the two vertical
+        # candidates pull the result towards their average.
+        rows = torch.tensor([0.0, 0.1, 0.3, 0.9, 1.0])
+        guide = rows.view(1, 5, 1).expand(3, 5, 5).contiguous()
+        warped = guide.clone()
+        valid = torch.ones(5, 5, dtype=torch.bool)
+        valid[2, 2] = False
+        depth = torch.full((5, 5), 0.2)
+        out = stereo._fill_disocclusion(warped, valid, depth, guide=guide)
+        self.assertLess(float(out[0, 2, 2]), 0.37)
+
+    def test_valid_pixels_untouched(self):
+        warped = torch.rand(3, 4, 6)
+        valid = torch.rand(4, 6) > 0.5
+        valid[0, 0] = True
+        depth = torch.rand(4, 6)
+        out = stereo._fill_disocclusion(warped, valid, depth, guide=warped)
+        self.assertTrue(torch.equal(out[:, valid], warped[:, valid]))
+
     def test_warp_fills_hole_with_background(self):
         h, w = 32, 256
         d = torch.zeros(h, w)

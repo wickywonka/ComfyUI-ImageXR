@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -51,6 +53,10 @@ NORMAL_RELIEF_SIGN = 1.0
 # 仅主体 mask 存在时生效，羽化 mask 保证边界连续。隐藏常量。
 DEPTH_RELIEF_GAIN = 0.6
 
+# 度量视差安全上限：focal + baseline 模式下，单眼位移不超过图像较短边的该比例。
+# 深度异常值（近端尖峰）会让 f*B/z 爆掉扫描宽度，必须限幅。隐藏常量。
+METRIC_MAX_SHIFT_FRAC = 0.02
+
 
 
 
@@ -77,22 +83,30 @@ def _safe_quantile(t: torch.Tensor, q) -> torch.Tensor:
     return torch.quantile(flat, q)
 
 
-def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
-    """Normalize metric depth to [0,1], 1=near 0=far, robust to sky.
+def _percentile_depth_and_range(z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Normalize metric depth to [0,1] and return the stretch's log-depth range.
 
     1%-98% percentile stretch over the whole image: flat scenes collapse to
     ~0.5 (no parallax), outliers/sky don't compress the subject. The map is
     continuous across the silhouette (no mask boundary), so it never creates a
     jagged contour or an amplified disocclusion halo. Subject relief is added
     separately as a feathered high-pass (relief_from_depth), not by re-banding.
+
+    The (lo, hi) pair is the affine map's log-depth range. Callers that need
+    metric depth back (focal-length parallax) invert src = lo + d*(hi-lo).
     """
     src = -torch.log(z)
     q = torch.tensor([0.01, 0.98], device=z.device)
     lo, hi = _safe_quantile(src, q)
     if hi - lo < 1e-4:
-        return torch.full_like(z, 0.5)
+        return torch.full_like(z, 0.5), lo, hi
     d = (src - lo) / (hi - lo)        # larger src = nearer
-    return d.clamp_(0.0, 1.0)
+    return d.clamp_(0.0, 1.0), lo, hi
+
+
+def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
+    """Normalized depth only; see _percentile_depth_and_range for the transform."""
+    return _percentile_depth_and_range(z)[0]
 
 
 def auto_max_depth_m(depth: torch.Tensor) -> float:
@@ -310,7 +324,8 @@ def _edge_suppress(d: torch.Tensor, width: int = 13) -> torch.Tensor:
 
 def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
                conv: float, edgeW: torch.Tensor, chunk_rows: int | None = None,
-               edge_map: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, dict]:
+               edge_map: torch.Tensor | None = None,
+               shift_px: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Occlusion-aware inverse gather for both eyes, sharing the row-wise gathers.
 
     For each output column u, solve  e(t) = t + K*(d(u+t) - conv) = 0  over the
@@ -321,6 +336,10 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     edge_map (a 0..1 ramp, high along hard depth boundaries) is only an
     auxiliary stabiliser: it shrinks the shift near silhouettes so the crossing
     scan has less work to do.
+
+    shift_px replaces the strength-based shift with an explicit signed
+    left-eye displacement map in pixels (focal-length mode). The right eye is
+    its negation, as with the strength path.
 
     Returns (left, right, masks) with masks = {"left_valid", "left_depth",
     "right_valid", "right_depth"} — valid is True where a crossing was found,
@@ -337,7 +356,10 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     # Fraction is taken of the shorter dimension so landscape images do not
     # get disproportionately larger physical shifts.
     span = min(h, w)
-    a = 0.5 * strength * span * (d - conv) * edgeW.view(1, w)   # (H, W)
+    if shift_px is None:
+        a = 0.5 * strength * span * (d - conv) * edgeW.view(1, w)   # (H, W)
+    else:
+        a = shift_px * edgeW.view(1, w)
     a = a * (1.0 - EDGE_SUPPRESS_MAX * edge_map)
 
     u = torch.arange(w, device=device)
@@ -399,6 +421,29 @@ def _compress_far_disparity(d: torch.Tensor, convergence: float) -> torch.Tensor
     )
 
 
+def _metric_shift(d: torch.Tensor, depth_lo: torch.Tensor, depth_hi: torch.Tensor,
+                  convergence: float, focal_px: float, baseline_mm: float,
+                  max_depth_m: float, span: int) -> torch.Tensor:
+    """Per-eye disparity in input pixels from a focal length and a baseline.
+
+    Parallel-camera geometry: the total disparity between the eyes is f*B/z,
+    so at metric depth z the signed half-shift is
+    0.5*f*B*(1/z - 1/z_conv), where z_conv is the metric depth of the screen
+    plane. The depth is recovered from the same log-percentile transform that
+    built d, so relief and range expansion carry through unchanged.
+
+    The shift is clamped to METRIC_MAX_SHIFT_FRAC of the shorter side: a
+    mis-estimated near pixel would otherwise blow up the occlusion scan width.
+    """
+    src = depth_lo + d * (depth_hi - depth_lo)
+    z = torch.exp(-src).clamp_(MIN_DEPTH_M, max_depth_m)
+    src_conv = float(depth_lo) + convergence * float(depth_hi - depth_lo)
+    z_conv = min(max(math.exp(-src_conv), MIN_DEPTH_M), max_depth_m)
+    shift = 0.5 * float(focal_px) * (baseline_mm / 1000.0) * (1.0 / z - 1.0 / z_conv)
+    cap = METRIC_MAX_SHIFT_FRAC * span
+    return shift.clamp_(-cap, cap)
+
+
 def synthesize_stereo(
     image: torch.Tensor,
     depth: torch.Tensor,
@@ -409,6 +454,8 @@ def synthesize_stereo(
     normal: torch.Tensor | None = None,
     depth_processing: bool = True,
     range_expand: bool = True,
+    focal_px: float | None = None,
+    baseline_mm: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Warp one view into rectified left/right images from metric depth.
 
@@ -424,7 +471,8 @@ def synthesize_stereo(
         is protected at slope 1 while far distances recede harder, then the
         scene recedes by DEPTH_PUSH_BACK
       - per-pixel shift = eye * 0.5 * strength * (d - convergence), solved
-        occlusion-aware (nearest-depth crossing wins)
+        occlusion-aware (nearest-depth crossing wins); with a focal length and
+        a stereo baseline the shift comes from f*B*(1/z - 1/z_conv) instead
 
     Args:
         image: (3, H, W) float in [0, 1].
@@ -446,6 +494,11 @@ def synthesize_stereo(
             normal fusion still apply). The normal fusion at the warp stage always applies.
         range_expand: when False, skips the range-expansion + center-bias / push-back preparation
             (the warp uses the percentile-normalized depth directly).
+        focal_px: focal length in source-image pixels, or None. With
+            baseline_mm > 0 the per-eye shift is derived from the physical
+            stereo geometry instead of `strength`; `strength` is ignored.
+        baseline_mm: physical interocular distance in millimeters. 0 = off
+            (strength-based relative parallax).
 
     Returns (left, right, meta) where meta carries the convergence,
     max_depth_m, per-eye valid masks and the left/right consistency stats.
@@ -459,7 +512,7 @@ def synthesize_stereo(
     z = torch.where(torch.isfinite(z), z, torch.full_like(z, max_depth_m))
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
 
-    d = _percentile_depth(z)
+    d, depth_lo, depth_hi = _percentile_depth_and_range(z)
     if fg is not None:
         depth_relief = relief_from_depth(z, fg)
         if depth_relief is not None:
@@ -504,7 +557,16 @@ def synthesize_stereo(
     d = _compress_far_disparity(d, convergence)
     edgeW = _edge_fade(image.shape[-1], device)
 
-    left, right, masks = _warp_eyes(image, d, strength, convergence, edgeW, edge_map=edge_map)
+    # Metric parallax: f*B/z (parallel cameras) when both a focal length and a
+    # physical baseline are known; otherwise the strength-relative shift.
+    metric = bool(focal_px and focal_px > 0 and baseline_mm > 0)
+    shift_px = None
+    if metric:
+        span = min(image.shape[-2], image.shape[-1])
+        shift_px = _metric_shift(d, depth_lo, depth_hi, convergence,
+                                 float(focal_px), baseline_mm, max_depth_m, span)
+    left, right, masks = _warp_eyes(image, d, strength, convergence, edgeW,
+                                    edge_map=edge_map, shift_px=shift_px)
     # Left/right consistency: where both eyes found a crossing, compare the
     # two picked source depths. Pixels where only one eye found one are the
     # silhouette-sliver exposure band and are counted as gaps, not mismatch.
@@ -526,6 +588,12 @@ def synthesize_stereo(
         "right_depth": masks["right_depth"],
         "disocclusion": hole,
         "final_depth": d,
+        "parallax": {
+            "mode": "metric" if metric else "relative",
+            "focal_px": float(focal_px) if (focal_px and focal_px > 0) else None,
+            "baseline_mm": float(baseline_mm),
+            "max_shift_px": float(shift_px.abs().max()) if shift_px is not None else None,
+        },
         "consistency": {
             "mean": consistency_mean,
             "bad_pct": consistency_bad_pct,

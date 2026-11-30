@@ -326,5 +326,61 @@ class ReliefTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(meta["final_depth"]).all())
 
 
+class MetricParallaxTest(unittest.TestCase):
+    def test_percentile_range_roundtrip(self):
+        torch.manual_seed(5)
+        z = torch.rand(64, 64) * 10.0 + 0.1
+        d, lo, hi = stereo._percentile_depth_and_range(z)
+        back = torch.exp(-(lo + d * (hi - lo)))
+        inside = (d > 0.001) & (d < 0.999)
+        self.assertTrue(torch.allclose(back[inside], z[inside], atol=1e-3))
+
+    def test_shift_zero_at_convergence(self):
+        d = torch.tensor([0.3, 0.5, 0.8])
+        shift = stereo._metric_shift(
+            d, torch.tensor(0.0), torch.tensor(2.0),
+            convergence=0.5, focal_px=1000.0, baseline_mm=63.5,
+            max_depth_m=100.0, span=1000,
+        )
+        self.assertLess(float(shift[0]), 0.0)
+        self.assertAlmostEqual(float(shift[1]), 0.0, places=6)
+        self.assertGreater(float(shift[2]), 0.0)
+
+    def test_shift_is_capped(self):
+        shift = stereo._metric_shift(
+            torch.tensor([1.0]), torch.tensor(0.0), torch.tensor(10.0),
+            convergence=0.0, focal_px=1000.0, baseline_mm=63.5,
+            max_depth_m=100.0, span=1000,
+        )
+        self.assertAlmostEqual(float(shift[0]),
+                               stereo.METRIC_MAX_SHIFT_FRAC * 1000, places=4)
+
+    def test_mode_switch_and_meta(self):
+        torch.manual_seed(6)
+        h, w = 48, 64
+        z = torch.full((h, w), 4.0)
+        z[:, :32] = 1.0
+        image = torch.rand(3, h, w)
+
+        _, _, rel = stereo.synthesize_stereo(image, z, strength=0.006)
+        self.assertEqual(rel["parallax"]["mode"], "relative")
+        self.assertIsNone(rel["parallax"]["max_shift_px"])
+
+        left, right, met = stereo.synthesize_stereo(
+            image, z, strength=0.006, focal_px=100.0, baseline_mm=63.5)
+        self.assertEqual(met["parallax"]["mode"], "metric")
+        self.assertAlmostEqual(met["parallax"]["focal_px"], 100.0)
+        self.assertIsNotNone(met["parallax"]["max_shift_px"])
+        self.assertFalse(torch.equal(left, right))
+
+    def test_zero_baseline_keeps_relative(self):
+        torch.manual_seed(7)
+        z = torch.rand(32, 48) * 5.0 + 0.5
+        image = torch.rand(3, 32, 48)
+        _, _, meta = stereo.synthesize_stereo(
+            image, z, strength=0.006, focal_px=800.0, baseline_mm=0.0)
+        self.assertEqual(meta["parallax"]["mode"], "relative")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

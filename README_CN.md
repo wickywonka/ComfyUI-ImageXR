@@ -16,7 +16,7 @@
 
 本自定义节点提供四个节点：
 
-- **ImageXR Mono To Depth**：仅执行深度估计，输出 `depth` 与彩色预览图。只有这一步会调用深度模型。
+- **ImageXR Mono To Depth**：仅执行深度估计，输出 `depth`、`focal_px`（源图像像素单位的焦距，无相机头时为 0）与彩色预览图。只有这一步会调用深度模型。
 - **ImageXR Depth To Stereo**：仅执行视差合成，输出 `stereo`（以及可选的 `disocclusion_mask` 输出 — 剪影背后两个眼睛都找不到有效来源的区域 — 和 `depth_preview` 输出 — warp 实际使用的最终处理后的深度预览，热色 = 近，冷色 = 远，黑色 = 无效）。修改 strength 或 mask 时仅重跑此节点，不会再触发深度模型。
 - **ImageXR Mono To Stereo**：上述两步的合并版本，输出与拆分节点一致。建议使用拆分节点。
 - **MoGe 法线图**：MoGe-3 也返回逐像素单元法线（H, W, 3),现已用于拧紧扭转边界，并通过 DepthResult.normal 暴露（其他后端忽略）。
@@ -36,6 +36,7 @@
 - **strength**（默认 0.006）：前景弹出幅度，取值约为 0.004（弱）/ 0.006（中）/ 0.009（强），以图像较短边的比例表示。
 - **range_expand**（默认 `on`）：控制 range-expansion + center-bias + push-back 准备环节（让主体弹出并把远处压回去）。关闭时跳过该环节，直接用 percentile 归一化的深度（+ 可选 normal 融合）参与 warp。
 - **pixels_mp**（默认 2.0，0 表示不缩放）：深度估计阶段的工作分辨率预算，单位为百万像素。图片缩放至该预算后用于测深度，立体渲染仍使用原始尺寸。
+- **stereo_baseline_mm**（默认 0，即关闭）：度量视差的双目基线。大于 0 且 `focal_px` 可用时，单眼位移改为物理几何 f×B/z（z 为度量深度），此时 `strength` 被忽略。用于替代任意强度的相对视差。
 - **depth_processing**（默认 off）：开关 RGB-guided bilateral + edge-adaptive-blur 预处理链（默认关闭，仅使用 percentile 归一化 + 可选 normal 融合）。
 
 ## 深度模型

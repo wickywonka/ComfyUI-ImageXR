@@ -162,6 +162,11 @@ def _estimate_depth_impl(rgb, model, pixels_mp):
         work_rgb = rgb
     result = create_estimator(model).predict(work_rgb)
     depth = result.depth
+    focal = result.focallength_px
+    if focal is not None and work_size is not None:
+        # The estimator reports focal for the downscaled input; scale it to the
+        # source resolution so the pixel disparity stays resolution-correct.
+        focal = focal * (w / float(work_size[1]))
     if (depth.shape[-2], depth.shape[-1]) != (h, w):
         # Restore to the original resolution, preserving non-finite (invalid)
         # pixels as inf instead of letting inf blend into neighbouring pixels.
@@ -184,7 +189,19 @@ def _estimate_depth_impl(rgb, model, pixels_mp):
         )[0].permute(1, 2, 0)
         # 双线性插值会混合相邻方向、损失单位长度，重新归一化。
         normal = normal / normal.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-    return depth, result.focallength_px, normal
+    return depth, focal, normal
+
+
+def _parallax_note(meta):
+    """Compact parallax-mode note for the status line."""
+    p = meta.get("parallax")
+    if not p:
+        return ""
+    if p["mode"] == "metric":
+        return f" · metric {p['baseline_mm']:.1f}mm f={p['focal_px']:.0f}px"
+    if p["baseline_mm"] > 0:
+        return " · relative (no focal)"
+    return ""
 
 
 def _status_extra(meta):
@@ -207,11 +224,13 @@ def _disocclusion_mask(meta):
 
 
 def _synthesize_stereo(image, depth, mask, strength, normal=None,
-                     depth_processing=True, range_expand=True):
+                     depth_processing=True, range_expand=True,
+                     focal_px=None, baseline_mm=0.0):
     """Synthesize the side-by-side stereo pair from a metric depth map.
 
     image: (B, H, W, C) tensor (RGBA sources keep their alpha).
     depth: (H, W) float32 CPU tensor (inf for invalid pixels).
+    focal_px / baseline_mm: metric parallax (0 baseline = strength-based).
     Returns (stereo (C, H, 2W) CPU tensor, meta dict with convergence/max_depth_m,
     the per-eye valid/disocclusion masks, consistency stats and the alpha_composite
     flag).
@@ -252,6 +271,8 @@ def _synthesize_stereo(image, depth, mask, strength, normal=None,
             normal=normal.to(device) if normal is not None else None,
             depth_processing=depth_processing,
             range_expand=range_expand,
+            focal_px=focal_px,
+            baseline_mm=baseline_mm,
         )
         left, right = left.cpu(), right.cpu()
     else:
@@ -260,6 +281,8 @@ def _synthesize_stereo(image, depth, mask, strength, normal=None,
             normal=normal,
             depth_processing=depth_processing,
             range_expand=range_expand,
+            focal_px=focal_px,
+            baseline_mm=baseline_mm,
         )
     if alpha_composite:
         alpha = fg_src.unsqueeze(0)  # (1, H, W)
@@ -326,6 +349,13 @@ class ImageXR_MonoToDepth(io.ComfyNode):
                     tooltip="Normal map preview (RGB = normal*0.5+0.5): front-facing = blue. "
                             "Black when the backend has no normals.",
                 ),
+                io.Float.Output(
+                    "focal_px",
+                    display_name="Focal (px)",
+                    tooltip="Focal length in source-image pixels, or 0 when the backend "
+                            "has no camera head. Connect to ImageXR Depth To Stereo to "
+                            "enable metric parallax (with a baseline).",
+                ),
             ],
         )
 
@@ -351,6 +381,7 @@ class ImageXR_MonoToDepth(io.ComfyNode):
         normal_img = _normal_preview(normal, h, w)
         return io.NodeOutput(
             depth, _img(depth_img), normal, _img(normal_img),
+            float(focal) if focal else 0.0,
             ui=ui.PreviewText(status),
         )
 
@@ -407,6 +438,19 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                             "the output stays RGB with the background kept. For transparency, pass an "
                             "RGBA image directly.",
                 ),
+                io.Float.Input(
+                    "focal_px", default=0.0, min=0.0, max=200000.0, step=1.0,
+                    display_name="Focal (px)",
+                    tooltip="Focal length in source-image pixels from ImageXR Mono To Depth. "
+                            "0 = unknown; leave unconnected for strength-based parallax.",
+                ),
+                io.Float.Input(
+                    "stereo_baseline_mm", default=0.0, min=0.0, max=120.0, step=0.5,
+                    display_name="Stereo Baseline (mm)",
+                    tooltip="Physical interocular distance for metric parallax: 0 = off "
+                            "(strength-based). When > 0 and focal_px is available, the "
+                            "per-eye shift is f*B/z and strength is ignored.",
+                ),
             ],
             outputs=[
                 io.Image.Output(
@@ -429,18 +473,20 @@ class ImageXR_DepthToStereo(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, depth, depth_normal=None, mask=None, strength=0.006, depth_processing="off", range_expand="on"):
+    def fingerprint_inputs(cls, image, depth, depth_normal=None, mask=None, strength=0.006, depth_processing="off", range_expand="on", focal_px=0.0, stereo_baseline_mm=0.0):
         # Connected inputs (image/depth/depth_normal/mask) are skipped by the
         # framework; only the widgets that change the render need to be
-        # fingerprinted.
-        return [strength, depth_processing, range_expand]
+        # fingerprinted. focal_px may be a link (skipped) or a literal widget.
+        return [strength, depth_processing, range_expand, stereo_baseline_mm, focal_px]
 
     @classmethod
-    def execute(cls, image, depth, depth_normal=None, mask=None, strength=0.006, depth_processing="off", range_expand="on") -> io.NodeOutput:
+    def execute(cls, image, depth, depth_normal=None, mask=None, strength=0.006, depth_processing="off", range_expand="on", focal_px=0.0, stereo_baseline_mm=0.0) -> io.NodeOutput:
         stereo, meta = _synthesize_stereo(image, depth, mask, strength,
                                          normal=depth_normal,
                                          depth_processing=(depth_processing != "off"),
-                                         range_expand=(range_expand != "off"))
+                                         range_expand=(range_expand != "off"),
+                                         focal_px=focal_px or None,
+                                         baseline_mm=stereo_baseline_mm)
         status = f"strength {strength:.3f} · conv {meta['convergence']:.2f}(auto) · far {meta['max_depth_m']:.1f}m(auto)"
         if meta["alpha_composite"]:
             status += " · alpha"
@@ -449,7 +495,7 @@ class ImageXR_DepthToStereo(io.ComfyNode):
         depth_preview = _processed_depth_preview(meta["final_depth"], invalid).cpu()
         return io.NodeOutput(
             _img(stereo), mask_out, _img(depth_preview),
-            ui=ui.PreviewText(status + _status_extra(meta)),
+            ui=ui.PreviewText(status + _parallax_note(meta) + _status_extra(meta)),
         )
 
 
@@ -512,6 +558,13 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                             "the output stays RGB with the background kept. For transparency, pass an "
                             "RGBA image directly.",
                 ),
+                io.Float.Input(
+                    "stereo_baseline_mm", default=0.0, min=0.0, max=120.0, step=0.5,
+                    display_name="Stereo Baseline (mm)",
+                    tooltip="Physical interocular distance for metric parallax: 0 = off "
+                            "(strength-based). When > 0 and the backend reports a focal "
+                            "length, the per-eye shift is f*B/z and strength is ignored.",
+                ),
             ],
             outputs=[
                 io.Image.Output(
@@ -526,15 +579,16 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, model, strength, pixels_mp, mask=None, depth_processing="off", range_expand="on"):
+    def fingerprint_inputs(cls, image, model, strength, pixels_mp, mask=None, depth_processing="off", range_expand="on", stereo_baseline_mm=0.0):
         # The default signature only carries the model filename; track size/mtime
         # of the weight file (and the shared FOV checkpoint) so that replacing a
         # same-named file also invalidates the cache. The pixel budget must be
         # part of the fingerprint or changing it leaves stale results.
-        return [*fingerprint_model_files(model), pixels_mp, depth_processing, range_expand]
+        return [*fingerprint_model_files(model), pixels_mp, depth_processing, range_expand,
+                stereo_baseline_mm]
 
     @classmethod
-    def execute(cls, image, model, strength, pixels_mp, mask=None, depth_processing="off", range_expand="on") -> io.NodeOutput:
+    def execute(cls, image, model, strength, pixels_mp, mask=None, depth_processing="off", range_expand="on", stereo_baseline_mm=0.0) -> io.NodeOutput:
         batch = image[:1]
         h, w = batch.shape[1], batch.shape[2]
         rgb = batch[0][..., :3].permute(2, 0, 1).float()
@@ -542,7 +596,9 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         stereo, meta = _synthesize_stereo(batch, depth, mask, strength,
                                          normal=normal,
                                          depth_processing=(depth_processing != "off"),
-                                         range_expand=(range_expand != "off"))
+                                         range_expand=(range_expand != "off"),
+                                         focal_px=focal,
+                                         baseline_mm=stereo_baseline_mm)
         depth_img = _depth_preview(depth)
 
         focal_txt = f"f={focal:.0f}px" if focal else "f=—"
@@ -551,7 +607,7 @@ class ImageXR_MonoToStereo(io.ComfyNode):
             status += " · alpha"
         return io.NodeOutput(
             _img(stereo), _img(depth_img),
-            ui=ui.PreviewText(status + _status_extra(meta)),
+            ui=ui.PreviewText(status + _parallax_note(meta) + _status_extra(meta)),
         )
 
 

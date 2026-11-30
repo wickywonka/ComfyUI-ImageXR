@@ -16,7 +16,7 @@ A ready-made workflow (depth estimation + stereo synthesis + VR viewer, with a d
 
 This custom node pack provides four nodes:
 
-- **ImageXR Mono To Depth**: runs depth estimation only and outputs `depth` and a colored preview. Only this step calls the depth model.
+- **ImageXR Mono To Depth**: runs depth estimation only and outputs `depth`, `focal_px` (focal length in source-image pixels, 0 when the backend has no camera head) and a colored preview. Only this step calls the depth model.
 - **ImageXR Depth To Stereo**: runs disparity synthesis only and outputs `stereo`, plus optional outputs — `disocclusion_mask` (the band behind the silhouette where neither eye could find a valid source) and `depth_preview` (the final processed depth used by the warp: hot = near, cool = far, black = invalid). Changing strength or mask re-runs only this node — it never triggers the depth model again.
 - **ImageXR Mono To Stereo**: a merged version of the two steps above, with the same outputs as the split nodes. The split nodes are recommended.
 The split path (Mono To Depth → Depth To Stereo) also forwards the normal through the new `depth_normal` DepthSocket output (ignored by other backends).
@@ -38,6 +38,7 @@ When both are connected, the mask takes priority, and the output is RGB.
 - **model**: depth model weights. The node only lists files that actually exist in the `models/depth/` directory; no default option is provided.
 - **strength** (default 0.006): foreground pop-out magnitude, roughly 0.004 (weak) / 0.006 (medium) / 0.009 (strong), expressed as a fraction of the shorter image dimension.
 - **pixels_mp** (default 2.0, 0 means no scaling): the working resolution budget (in megapixels) for the depth estimation stage. The image is scaled to this budget before depth estimation; stereo rendering still uses the original size.
+- **stereo_baseline_mm** (default 0, off): physical interocular distance for metric parallax. When > 0 and `focal_px` is available, the per-eye shift becomes the physical f*B/z (z = metric depth) and `strength` is ignored.
 - **depth_processing** (default off): turns the RGB-guided bilateral + edge-adaptive-blur preparation chain on/off (skipped by default, keeping percentile normalization + optional normal fusion).
 - **range_expand** (default on): turns the range-expansion + center-bias + push-back preparation on/off (pops the subject out and recedes the far field). Turn it off to feed the percentile-normalized depth (+ optional normal fusion) directly to the warp.
 

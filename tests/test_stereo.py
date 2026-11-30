@@ -490,12 +490,12 @@ class HoleFillTest(unittest.TestCase):
         self.assertTrue(torch.equal(out, warped))
 
     def test_warp_fills_hole_with_background(self):
-        h, w = 32, 64
+        h, w = 32, 256
         d = torch.zeros(h, w)
-        d[:, 32:] = 1.0                      # near right half
+        d[:, 128:] = 1.0                    # near right half
         image = torch.zeros(3, h, w)
-        image[..., :32] = 0.2                # far half is dark
-        image[..., 32:] = 0.9                # near half is bright
+        image[..., :128] = 0.2               # far half is dark
+        image[..., 128:] = 0.9               # near half is bright
         edgeW = stereo._edge_fade(w, d.device)
         left, _, masks = stereo._warp_eyes(
             image, d, strength=0.2, conv=0.0, edgeW=edgeW,
@@ -593,6 +593,33 @@ class VirtualRouteTest(unittest.TestCase):
         self.assertAlmostEqual(far["display"]["distance_m"], 2.0)
         self.assertNotEqual(near["parallax"]["max_shift_px"],
                             far["parallax"]["max_shift_px"])
+
+
+class JumpToleranceTest(unittest.TestCase):
+    def test_floor_and_ceiling(self):
+        self.assertAlmostEqual(stereo._jump_tolerance(0.0), stereo.ROOT_JUMP_MIN_PX)
+        self.assertAlmostEqual(stereo._jump_tolerance(4.0), stereo.ROOT_JUMP_MIN_PX)
+        self.assertAlmostEqual(stereo._jump_tolerance(20.0), 5.0)
+        self.assertAlmostEqual(stereo._jump_tolerance(1000.0), stereo.ROOT_JUMP_MAX_PX)
+
+    def test_meta_reports_tolerance(self):
+        torch.manual_seed(17)
+        z = 1.0 + 8.0 * torch.rand(32, 48)
+        image = torch.rand(3, 32, 48)
+        _, _, meta = stereo.synthesize_stereo(image, z, strength=0.006)
+        tol = meta["parallax"]["jump_tol_px"]
+        self.assertGreaterEqual(tol, stereo.ROOT_JUMP_MIN_PX)
+        self.assertLessEqual(tol, stereo.ROOT_JUMP_MAX_PX)
+        self.assertIn("jump_tol_relaxed", meta["parallax"])
+
+    def test_noise_budget_caps_holes(self):
+        torch.manual_seed(18)
+        z = 1.0 + 8.0 * torch.rand(384, 512)
+        image = torch.rand(3, 384, 512)
+        _, _, meta = stereo.synthesize_stereo(
+            image, z, strength=0.03, depth_processing=False)
+        self.assertTrue(meta["parallax"]["jump_tol_relaxed"])
+        self.assertLess(meta["consistency"]["hole_pct"], 20.0)
 
 
 if __name__ == "__main__":

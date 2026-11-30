@@ -63,10 +63,18 @@ METRIC_MAX_SHIFT_FRAC = 0.02
 # 按距离混合；否则只取更远（背景）的一侧，避免前景颜色渗入孔洞。隐藏常量。
 HOLE_FILL_BLEND_DEPTH = 0.05
 
-# 可信交点上限：相邻采样列的单眼位移差超过该像素数时，视为跨越深度断层的
-# 虚假交点（线性插值无法跨过跳变）。该区间不参与“最近深度胜出”，对应输出
-# 像素成为遮挡孔洞，再由相邻背景填充。隐藏常量。
-ROOT_MAX_JUMP_PX = 2.0
+# 可信交点判断线：相邻采样列的单眼位移差超过该像素数时，视为跨越深度断层的
+# 虚假交点（线性插值无法跨过跳变）。判断线随全场最大位移缩放：
+# 0.25 × max|a|，下限 2 px（小图/弱效果保持原行为），上限 8 px（大图/强效果
+# 避免把合法轮廓斜坡误判为断层）。隐藏常量。
+ROOT_JUMP_FRAC = 0.25
+ROOT_JUMP_MIN_PX = 2.0
+ROOT_JUMP_MAX_PX = 8.0
+
+# 挖空预算：整张图被拒绝的比例超过该值时，把判断线放宽一倍重扫一次，
+# 避免噪点深度整片被填。只放宽、不全部信任（全部信任会让假交点重新回来）。
+HOLE_BUDGET_FRAC = 0.05
+HOLE_BUDGET_RELAX = 2.0
 
 # 标定路线的屏幕平面（平面放置距离，米）。
 # 自动值夹紧在 0.5-4 m（人像/室内 + AR 房间）；手动 screen_distance_m 允许 0.2-10 m。
@@ -302,8 +310,21 @@ def _edge_fade(w: int, device) -> torch.Tensor:
     return _smoothstep(torch.minimum(x, 1.0 - x), 0.0, 0.012)
 
 
+def _jump_tolerance(max_shift_px: float) -> float:
+    """Trust line for the crossing scan, scaled by the largest shift on screen.
+
+    25% of the maximum shift, clamped to 2-8 px. The floor keeps small images
+    and weak parallax at the old behavior; the ceiling stops a high-resolution
+    or strong-parallax frame from rejecting valid contour ramps as
+    discontinuities.
+    """
+    return min(max(ROOT_JUMP_FRAC * float(max_shift_px), ROOT_JUMP_MIN_PX),
+               ROOT_JUMP_MAX_PX)
+
+
 def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
-              reach: int, w: int, u: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+              reach: int, w: int, u: torch.Tensor,
+              jump_tol: float = ROOT_JUMP_MIN_PX) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Occlusion-aware crossing scan for one block of rows.
 
     Returns (source_x, has_crossing, picked_depth) per (block-row, column):
@@ -311,10 +332,11 @@ def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
     source depth at that crossing (nearer = 1).
 
     A crossing is trusted only when the shift changes gradually across its tap
-    pair: a depth discontinuity makes the linear interpolation produce a root
-    that does not exist, which would paint foreground into the exposed band.
-    Untrusted intervals are dropped, so those pixels come back as holes and
-    the caller fills them from the surrounding background.
+    pair (|jump| <= jump_tol): a depth discontinuity makes the linear
+    interpolation produce a root that does not exist, which would paint
+    foreground into the exposed band. Untrusted intervals are dropped, so
+    those pixels come back as holes and the caller fills them from the
+    surrounding background.
     """
     t_view = t.view(1, 1, -1)
     e = t_view + off_src
@@ -330,7 +352,7 @@ def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
     t_idx = torch.arange(2 * reach, device=off_src.device, dtype=torch.float32)
     root_t = (t_idx.view(1, 1, -1) + f) - reach               # (hb, W, T-1)
     d_root = d_src[..., :-1] + f * (d_src[..., 1:] - d_src[..., :-1])
-    score = torch.where(cross & (jump <= ROOT_MAX_JUMP_PX), d_root,
+    score = torch.where(cross & (jump <= jump_tol), d_root,
                         torch.full_like(d_root, -1e9))
     best = score.argmax(-1)                                   # (hb, W)
     best_t = torch.gather(root_t, 2, best.unsqueeze(-1)).squeeze(-1)
@@ -435,6 +457,12 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     left-eye displacement map in pixels (focal-length mode). The right eye is
     its negation, as with the strength path.
 
+    The trust line for rejecting false crossings scales with the largest shift
+    (2-8 px). If the gate leaves more than HOLE_BUDGET_FRAC of the image as
+    holes, the line is relaxed once (doubled, capped at 8 px) and the scan is
+    repeated; the effective values are reported in masks["jump_tol_px"] and
+    masks["jump_tol_relaxed"].
+
     aux (C, H, W), e.g. an alpha channel, is warped with the same per-eye
     coordinates and the same hole fill, so transparency follows the parallax.
     Its warped copies come back as masks["left_aux"] / masks["right_aux"].
@@ -474,24 +502,43 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     depth_r = torch.zeros(h, w, device=device)
     rows = torch.arange(h, device=device)
 
-    for r0 in range(0, h, chunk_rows):
-        r1 = min(r0 + chunk_rows, h)
-        hb = r1 - r0
-        # Per-block scan width: a crossing satisfies |t| <= max|a| in the block,
-        # so the block's own max offset covers every crossing. Same result as a
-        # global reach (up to ~1e-6 float rounding), without paying the worst
-        # row's width everywhere.
-        reach = int(a[r0:r1].abs().max().item()) + 2
-        T = 2 * reach + 1
-        ti = torch.arange(-reach, reach + 1, device=device)   # long (indexing)
-        t = ti.float()                                        # float (e math)
-        xs = (u.view(-1, 1) + ti.view(1, -1)).clamp(0, w - 1)  # (W, T)
-        gi = rows[r0:r1].view(hb, 1, 1) * w + xs.view(1, w, T)  # (hb, W, T)
-        off_src = a_flat[gi]                                  # (hb, W, T)
-        d_src = d_flat[gi]                                    # (hb, W, T)
+    # The trust line and the hole budget are image-global so the result stays
+    # independent of the row-chunk size (see the per-row equivalence test).
+    jump_tol = _jump_tolerance(float(a.abs().max().item()))
+    jump_relaxed = False
+    for _attempt in range(2):
+        if _attempt > 0:
+            # One relaxation only: double the line before the second scan so
+            # the reported value matches the scan that produced the result.
+            jump_tol = min(jump_tol * HOLE_BUDGET_RELAX, ROOT_JUMP_MAX_PX)
+            jump_relaxed = True
+        for r0 in range(0, h, chunk_rows):
+            r1 = min(r0 + chunk_rows, h)
+            hb = r1 - r0
+            # Per-block scan width: a crossing satisfies |t| <= max|a| in the block,
+            # so the block's own max offset covers every crossing. Same result as a
+            # global reach (up to ~1e-6 float rounding), without paying the worst
+            # row's width everywhere.
+            reach = int(a[r0:r1].abs().max().item()) + 2
+            T = 2 * reach + 1
+            ti = torch.arange(-reach, reach + 1, device=device)   # long (indexing)
+            t = ti.float()                                        # float (e math)
+            xs = (u.view(-1, 1) + ti.view(1, -1)).clamp(0, w - 1)  # (W, T)
+            gi = rows[r0:r1].view(hb, 1, 1) * w + xs.view(1, w, T)  # (hb, W, T)
+            off_src = a_flat[gi]                                  # (hb, W, T)
+            d_src = d_flat[gi]                                    # (hb, W, T)
 
-        x_final_l[r0:r1], valid_l[r0:r1], depth_l[r0:r1] = _scan_eye(off_src, d_src, t, reach, w, u)
-        x_final_r[r0:r1], valid_r[r0:r1], depth_r[r0:r1] = _scan_eye(-off_src, d_src, t, reach, w, u)
+            x_final_l[r0:r1], valid_l[r0:r1], depth_l[r0:r1] = _scan_eye(
+                off_src, d_src, t, reach, w, u, jump_tol)
+            x_final_r[r0:r1], valid_r[r0:r1], depth_r[r0:r1] = _scan_eye(
+                -off_src, d_src, t, reach, w, u, jump_tol)
+
+        # Hole budget: if the gate rejected too much of the image, relax the
+        # line once instead of trusting every crossing (which brings the fake
+        # roots back). This is global, so chunking cannot change the result.
+        hole_frac = float((((~valid_l) | (~valid_r)).float().mean()))
+        if hole_frac <= HOLE_BUDGET_FRAC or jump_tol >= ROOT_JUMP_MAX_PX:
+            break
 
     gy = (torch.arange(h, device=device, dtype=torch.float32).view(-1, 1).expand(h, w)
           * 2.0 / max(h - 1, 1)) - 1.0
@@ -514,7 +561,8 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
             a = _fill_disocclusion(a, valid, picked)
             aux_outs.append(a.clamp_(0.0, 1.0))
     masks = {"left_valid": valid_l, "left_depth": depth_l,
-             "right_valid": valid_r, "right_depth": depth_r}
+             "right_valid": valid_r, "right_depth": depth_r,
+             "jump_tol_px": jump_tol, "jump_tol_relaxed": jump_relaxed}
     if aux_outs:
         masks["left_aux"], masks["right_aux"] = aux_outs[0], aux_outs[1]
     return outs[0], outs[1], masks
@@ -830,6 +878,8 @@ def synthesize_stereo(
             "range_expand_skipped": bool(calibrated and range_expand),
             "virtual_near_m": float(virtual_near_m) if virtual else None,
             "virtual_far_m": float(virtual_far_m) if virtual else None,
+            "jump_tol_px": masks.get("jump_tol_px"),
+            "jump_tol_relaxed": masks.get("jump_tol_relaxed", False),
         },
         "display": display,
         "consistency": {

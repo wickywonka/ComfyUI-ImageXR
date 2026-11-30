@@ -66,6 +66,23 @@ HOLE_FILL_BLEND_DEPTH = 0.05
 # 像素成为遮挡孔洞，再由相邻背景填充。隐藏常量。
 ROOT_MAX_JUMP_PX = 2.0
 
+# 标定路线的屏幕平面（平面放置距离，米）。
+# 自动值夹紧在 0.5-4 m（人像/室内 + AR 房间）；手动 screen_distance_m 允许 0.2-10 m。
+SCREEN_DISTANCE_AUTO_MIN_M = 0.5
+SCREEN_DISTANCE_AUTO_MAX_M = 4.0
+SCREEN_DISTANCE_MIN_M = 0.2
+SCREEN_DISTANCE_MAX_M = 10.0
+
+# 无焦距路线（虚拟度量）的默认值：屏幕距离与虚拟深度范围（米）。
+VIRTUAL_SCREEN_DISTANCE_M = 1.0
+VIRTUAL_NEAR_M = 0.3
+VIRTUAL_FAR_M = 10.0
+
+# 与 web/xr_viewer.js 的默认屏幕尺寸保持一致，用于无焦距路线的等效焦距：
+# 竖图固定 1.13 m 高，横图宽度封顶 1.6 m。
+VIEWER_FRAME_H_M = 1.13
+VIEWER_LANDSCAPE_MAX_W_M = 1.6
+
 
 
 
@@ -510,6 +527,68 @@ def _compress_far_disparity(d: torch.Tensor, convergence: float) -> torch.Tensor
     )
 
 
+def _z_from_normalized(d: torch.Tensor, depth_lo: torch.Tensor,
+                       depth_hi: torch.Tensor) -> torch.Tensor:
+    """Metric depth of a normalized-depth value (inverse percentile map)."""
+    return torch.exp(-(depth_lo + d * (depth_hi - depth_lo)))
+
+
+def _normalized_from_z(z: float, depth_lo: torch.Tensor,
+                       depth_hi: torch.Tensor) -> float:
+    """Normalized depth of a metric depth (forward percentile map, scalar)."""
+    span = float(depth_hi - depth_lo)
+    if abs(span) < 1e-8:
+        return 0.5
+    return (-math.log(max(float(z), MIN_DEPTH_M)) - float(depth_lo)) / span
+
+
+def _viewer_default_focal(h: int, w: int) -> float:
+    """Equivalent focal in source pixels for the viewer's default screen size.
+
+    Mirrors web/xr_viewer.js: portrait keeps a 1.13 m screen height, landscape
+    caps the width at 1.6 m. Using the same rule keeps the no-focal route's
+    default framing unchanged.
+    """
+    aspect = w / max(h, 1)
+    screen_h = VIEWER_FRAME_H_M
+    screen_w = screen_h * aspect
+    if aspect >= 1.0 and screen_w > VIEWER_LANDSCAPE_MAX_W_M:
+        screen_w = VIEWER_LANDSCAPE_MAX_W_M
+        screen_h = screen_w / aspect
+    return h / max(screen_h, 1e-6)
+
+
+def _virtual_depth(d: torch.Tensor, convergence: float, screen_m: float,
+                   near_m: float, far_m: float) -> torch.Tensor:
+    """Map normalized depth to a chosen virtual metric range.
+
+    The subject median (convergence) maps exactly to screen_m; d=1 maps to
+    near_m and d=0 maps to far_m, each side on a log scale. This is the
+    no-focal counterpart of the metric depth axis: a controlled, self-consistent
+    world scale instead of an arbitrary strength.
+    """
+    c = min(max(float(convergence), 0.05), 0.95)
+    near = min(max(float(near_m), MIN_DEPTH_M), screen_m * 0.95)
+    far = max(float(far_m), screen_m * 1.05)
+    t = d.clamp(0.0, 1.0)
+    near_t = ((t - c) / (1.0 - c)).clamp(min=0.0)
+    far_t = ((c - t) / c).clamp(min=0.0)
+    z_near = screen_m * (near / screen_m) ** near_t
+    z_far = screen_m * (far / screen_m) ** far_t
+    return torch.where(t >= c, z_near, z_far)
+
+
+def _disparity_shift(z: torch.Tensor, screen_m: float, focal_px: float,
+                     baseline_mm: float, max_depth_m: float,
+                     span: int) -> torch.Tensor:
+    """Per-eye disparity in source pixels for a metric or virtual depth map."""
+    z = z.clamp(MIN_DEPTH_M, max_depth_m)
+    screen = max(float(screen_m), MIN_DEPTH_M)
+    shift = 0.5 * float(focal_px) * (baseline_mm / 1000.0) * (1.0 / z - 1.0 / screen)
+    cap = METRIC_MAX_SHIFT_FRAC * span
+    return shift.clamp_(-cap, cap)
+
+
 def _metric_shift(d: torch.Tensor, depth_lo: torch.Tensor, depth_hi: torch.Tensor,
                   convergence: float, focal_px: float, baseline_mm: float,
                   max_depth_m: float, span: int) -> torch.Tensor:
@@ -521,16 +600,13 @@ def _metric_shift(d: torch.Tensor, depth_lo: torch.Tensor, depth_hi: torch.Tenso
     plane. The depth is recovered from the same log-percentile transform that
     built d, so relief and range expansion carry through unchanged.
 
-    The shift is clamped to METRIC_MAX_SHIFT_FRAC of the shorter side: a
-    mis-estimated near pixel would otherwise blow up the occlusion scan width.
+    Kept as the convenience wrapper for callers that only know the normalized
+    convergence; the calibrated pipeline passes an explicit screen distance to
+    _disparity_shift instead.
     """
-    src = depth_lo + d * (depth_hi - depth_lo)
-    z = torch.exp(-src).clamp_(MIN_DEPTH_M, max_depth_m)
-    src_conv = float(depth_lo) + convergence * float(depth_hi - depth_lo)
-    z_conv = min(max(math.exp(-src_conv), MIN_DEPTH_M), max_depth_m)
-    shift = 0.5 * float(focal_px) * (baseline_mm / 1000.0) * (1.0 / z - 1.0 / z_conv)
-    cap = METRIC_MAX_SHIFT_FRAC * span
-    return shift.clamp_(-cap, cap)
+    z = _z_from_normalized(d, depth_lo, depth_hi)
+    screen = math.exp(-(float(depth_lo) + convergence * float(depth_hi - depth_lo)))
+    return _disparity_shift(z, screen, focal_px, baseline_mm, max_depth_m, span)
 
 
 def synthesize_stereo(
@@ -546,6 +622,9 @@ def synthesize_stereo(
     focal_px: float | None = None,
     baseline_mm: float = 0.0,
     alpha: torch.Tensor | None = None,
+    screen_distance_m: float = 0.0,
+    virtual_near_m: float = VIRTUAL_NEAR_M,
+    virtual_far_m: float = VIRTUAL_FAR_M,
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Warp one view into rectified left/right images from metric depth.
 
@@ -562,7 +641,9 @@ def synthesize_stereo(
         scene recedes by DEPTH_PUSH_BACK
       - per-pixel shift = eye * 0.5 * strength * (d - convergence), solved
         occlusion-aware (nearest-depth crossing wins); with a focal length and
-        a stereo baseline the shift comes from f*B*(1/z - 1/z_conv) instead
+        a stereo baseline the shift comes from f*B*(1/z - 1/D); without a
+        focal length a chosen virtual range supplies z (self-consistent, the
+        world scale is a choice)
 
     Args:
         image: (3, H, W) float in [0, 1].
@@ -593,9 +674,16 @@ def synthesize_stereo(
         alpha: optional (H, W) alpha channel. It is warped with the same
             per-eye coordinates as the RGB content; the warped copies are
             returned as meta["alpha_left"] / meta["alpha_right"].
+        screen_distance_m: plane placement in meters. 0 = auto (metric: subject
+            plane clamped to 0.5-4 m; no focal: 1 m). The calibration is valid
+            when the viewer uses this distance and meta["display"]["focal_px"].
+        virtual_near_m / virtual_far_m: virtual depth range used when the
+            backend has no focal length; the subject plane maps to the screen
+            distance. Ignored by the metric route.
 
     Returns (left, right, meta) where meta carries the convergence,
-    max_depth_m, per-eye valid masks and the left/right consistency stats.
+    max_depth_m, per-eye valid masks, the left/right consistency stats and the
+    display contract (meta["display"], None in the legacy relative mode).
     """
     if max_depth_m is None:
         max_depth_m = auto_max_depth_m(depth)
@@ -625,18 +713,18 @@ def synthesize_stereo(
     edge_map = apply_normal_edge(edge_map, normal)
 
     # Screen plane comes from the depth actually used for the warp (post
-    # enhancement and smoothing), not from the raw percentile depth. The
-    # range is then expanded around the screen plane: the mid-distance (the
-    # band around the plane) is protected, while far distances recede harder.
+    # enhancement and smoothing), not from the raw percentile depth.
     #
-    # Metric parallax needs an untouched depth axis: range expansion and the
-    # far-disparity knee both remap d, which would turn f*B/z into the physical
-    # disparity of the remapped depth. Skip them in metric mode; the shift cap
-    # bounds extreme values instead.
-    metric = bool(focal_px and focal_px > 0 and baseline_mm > 0)
+    # Calibrated routes need an untouched depth axis: range expansion and the
+    # far-disparity knee both remap d. Skip them so the screen plane is the
+    # plane the viewer is told to use; the shift cap bounds extreme values.
+    has_focal = bool(focal_px and focal_px > 0)
+    metric = has_focal and baseline_mm > 0
+    virtual = (not has_focal) and baseline_mm > 0
+    calibrated = metric or virtual
     if convergence is None:
         convergence = _subject_median(d, fg)
-    if range_expand and not metric:
+    if range_expand and not calibrated:
         x = d - convergence                            # positive = near side
         near = torch.clamp(x, min=0.0)                 # pop-out side
         mid = torch.clamp(x, max=0.0)                  # protected mid-distance (slope 1)
@@ -654,15 +742,48 @@ def synthesize_stereo(
             _center_bias = float(meta_final_depth.mean()) - convergence
         meta_final_depth = meta_final_depth - _center_bias
         d = meta_final_depth - DEPTH_PUSH_BACK
-    if not metric:
+    if not calibrated:
         d = _compress_far_disparity(d, convergence)
     edgeW = _edge_fade(image.shape[-1], device)
 
+    display = None
     shift_px = None
-    if metric:
+    if calibrated:
         span = min(image.shape[-2], image.shape[-1])
-        shift_px = _metric_shift(d, depth_lo, depth_hi, convergence,
-                                 float(focal_px), baseline_mm, max_depth_m, span)
+        if metric:
+            # The subject plane is a real metric depth; auto D keeps it inside a
+            # comfortable range, a manual D wins up to the wider manual bounds.
+            z_conv = math.exp(-(float(depth_lo) + convergence * float(depth_hi - depth_lo)))
+            z_conv = min(max(z_conv, MIN_DEPTH_M), max_depth_m)
+            if screen_distance_m and screen_distance_m > 0:
+                screen_m = min(max(float(screen_distance_m), SCREEN_DISTANCE_MIN_M),
+                               SCREEN_DISTANCE_MAX_M)
+            else:
+                screen_m = min(max(z_conv, SCREEN_DISTANCE_AUTO_MIN_M),
+                               SCREEN_DISTANCE_AUTO_MAX_M)
+            z_eff = _z_from_normalized(d, depth_lo, depth_hi)
+            screen_focal = float(focal_px)
+            # Report the normalized depth of the actual screen plane.
+            convergence = _normalized_from_z(screen_m, depth_lo, depth_hi)
+            route = "metric"
+        else:
+            screen_m = float(screen_distance_m) if (screen_distance_m and screen_distance_m > 0) \
+                else VIRTUAL_SCREEN_DISTANCE_M
+            screen_m = min(max(screen_m, SCREEN_DISTANCE_MIN_M), SCREEN_DISTANCE_MAX_M)
+            z_eff = _virtual_depth(d, convergence, screen_m, virtual_near_m, virtual_far_m)
+            screen_focal = _viewer_default_focal(d.shape[0], d.shape[1])
+            route = "virtual_metric"
+        shift_px = _disparity_shift(z_eff, screen_m, screen_focal, baseline_mm,
+                                    max_depth_m if metric else max(max_depth_m, float(virtual_far_m)),
+                                    span)
+        display = {
+            "route": route,
+            "distance_m": screen_m,
+            "focal_px": screen_focal,
+            "width": int(d.shape[1]),
+            "height": int(d.shape[0]),
+            "baseline_mm": float(baseline_mm),
+        }
     aux = None
     if alpha is not None:
         aux = alpha.to(device, dtype=torch.float32)
@@ -695,12 +816,15 @@ def synthesize_stereo(
         "disocclusion": hole,
         "final_depth": d,
         "parallax": {
-            "mode": "metric" if metric else "relative",
-            "focal_px": float(focal_px) if (focal_px and focal_px > 0) else None,
+            "mode": "metric" if metric else ("virtual_metric" if virtual else "relative"),
+            "focal_px": float(focal_px) if has_focal else None,
             "baseline_mm": float(baseline_mm),
             "max_shift_px": float(shift_px.abs().max()) if shift_px is not None else None,
-            "range_expand_skipped": bool(metric and range_expand),
+            "range_expand_skipped": bool(calibrated and range_expand),
+            "virtual_near_m": float(virtual_near_m) if virtual else None,
+            "virtual_far_m": float(virtual_far_m) if virtual else None,
         },
+        "display": display,
         "consistency": {
             "mean": consistency_mean,
             "bad_pct": consistency_bad_pct,

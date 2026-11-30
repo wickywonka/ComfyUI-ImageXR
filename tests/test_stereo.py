@@ -416,6 +416,44 @@ class MetricParallaxTest(unittest.TestCase):
         self.assertAlmostEqual(meta["parallax"]["max_shift_px"], 0.0, places=6)
         self.assertTrue(torch.equal(left, right))
 
+    def test_metric_display_contract_auto(self):
+        torch.manual_seed(13)
+        z = torch.full((32, 48), 2.0)
+        image = torch.rand(3, 32, 48)
+        _, _, meta = stereo.synthesize_stereo(
+            image, z, focal_px=100.0, baseline_mm=63.5)
+        self.assertEqual(meta["parallax"]["mode"], "metric")
+        self.assertAlmostEqual(meta["display"]["distance_m"], 2.0, places=5)
+        self.assertAlmostEqual(meta["display"]["focal_px"], 100.0)
+
+    def test_metric_auto_distance_clamped(self):
+        torch.manual_seed(14)
+        z = torch.full((32, 48), 20.0)
+        image = torch.rand(3, 32, 48)
+        _, _, meta = stereo.synthesize_stereo(
+            image, z, focal_px=100.0, baseline_mm=63.5)
+        self.assertAlmostEqual(meta["display"]["distance_m"],
+                               stereo.SCREEN_DISTANCE_AUTO_MAX_M, places=5)
+
+    def test_metric_manual_distance(self):
+        torch.manual_seed(15)
+        z = torch.full((32, 48), 2.0)
+        image = torch.rand(3, 32, 48)
+        _, _, meta = stereo.synthesize_stereo(
+            image, z, focal_px=100.0, baseline_mm=63.5, screen_distance_m=1.0)
+        self.assertAlmostEqual(meta["display"]["distance_m"], 1.0)
+        # Uniform depth: every pixel sits at 2 m, the plane at 1 m, so the whole
+        # image gets one constant (non-zero) shift.
+        self.assertGreater(float(meta["parallax"]["max_shift_px"]), 0.0)
+
+    def test_legacy_has_no_display_contract(self):
+        torch.manual_seed(16)
+        z = 1.0 + 8.0 * torch.rand(32, 48)
+        image = torch.rand(3, 32, 48)
+        _, _, meta = stereo.synthesize_stereo(image, z)
+        self.assertIsNone(meta["display"])
+        self.assertEqual(meta["parallax"]["mode"], "relative")
+
 
 class HoleFillTest(unittest.TestCase):
     def test_farther_side_wins(self):
@@ -504,6 +542,57 @@ class AlphaWarpTest(unittest.TestCase):
         image, z, _ = self._scene()
         _, _, meta = stereo.synthesize_stereo(image, z, strength=0.01)
         self.assertNotIn("alpha_left", meta)
+
+
+class VirtualRouteTest(unittest.TestCase):
+    def test_virtual_depth_endpoints(self):
+        d = torch.tensor([0.0, 0.5, 1.0])
+        z = stereo._virtual_depth(d, convergence=0.5, screen_m=1.0,
+                                  near_m=0.3, far_m=10.0)
+        self.assertAlmostEqual(float(z[1]), 1.0, places=5)
+        self.assertAlmostEqual(float(z[2]), 0.3, places=5)
+        self.assertAlmostEqual(float(z[0]), 10.0, places=5)
+
+    def test_virtual_depth_monotonic(self):
+        d = torch.linspace(0.0, 1.0, 101)
+        z = stereo._virtual_depth(d, 0.6, 1.0, 0.3, 10.0)
+        self.assertTrue(bool((z[1:] <= z[:-1] + 1e-6).all()))
+
+    def test_viewer_focal_matches_default_frame(self):
+        # Portrait: 1.13 m high at 1 m -> f = H / 1.13.
+        self.assertAlmostEqual(stereo._viewer_default_focal(1000, 750), 1000 / 1.13, places=5)
+        # 16:9 landscape: width capped at 1.6 m -> screen height 0.9 m -> f = H / 0.9.
+        self.assertAlmostEqual(stereo._viewer_default_focal(900, 1600), 1000.0, places=5)
+
+    def test_route_b_meta(self):
+        torch.manual_seed(10)
+        h, w = 48, 64
+        z = torch.full((h, w), 5.0)
+        z[:, 32:] = 1.0
+        image = torch.rand(3, h, w)
+        _, _, meta = stereo.synthesize_stereo(
+            image, z, baseline_mm=63.5, focal_px=None,
+            screen_distance_m=1.0, virtual_near_m=0.3, virtual_far_m=10.0)
+        self.assertEqual(meta["parallax"]["mode"], "virtual_metric")
+        self.assertIsNotNone(meta["display"])
+        self.assertAlmostEqual(meta["display"]["distance_m"], 1.0)
+        self.assertGreater(meta["display"]["focal_px"], 0.0)
+        self.assertIsNone(meta["parallax"]["focal_px"])
+        self.assertTrue(meta["parallax"]["range_expand_skipped"])
+        self.assertGreater(float(meta["parallax"]["max_shift_px"]), 0.0)
+
+    def test_route_b_manual_screen_distance(self):
+        torch.manual_seed(12)
+        z = 1.0 + 8.0 * torch.rand(32, 48)
+        image = torch.rand(3, 32, 48)
+        _, _, near = stereo.synthesize_stereo(
+            image, z, baseline_mm=63.5, screen_distance_m=1.0)
+        _, _, far = stereo.synthesize_stereo(
+            image, z, baseline_mm=63.5, screen_distance_m=2.0)
+        self.assertAlmostEqual(near["display"]["distance_m"], 1.0)
+        self.assertAlmostEqual(far["display"]["distance_m"], 2.0)
+        self.assertNotEqual(near["parallax"]["max_shift_px"],
+                            far["parallax"]["max_shift_px"])
 
 
 if __name__ == "__main__":

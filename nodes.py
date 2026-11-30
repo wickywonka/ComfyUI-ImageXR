@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 
 import numpy as np
@@ -20,6 +21,11 @@ LATEST_DIR = os.path.join("imagexr", "latest")
 # Lets strength / depth_processing / range_expand be re-run without re-invoking
 # the depth model.
 DepthSocket = io.Custom("IMAGEXR_DEPTH")
+
+# Display contract from the stereo nodes to the VR viewer: the plane distance,
+# the focal used for synthesis, and the source size. The viewer sizes the
+# plane as W*D/f, H*D/f so the baked parallax decodes at the intended scale.
+GeometrySocket = io.Custom("IMAGEXR_GEOMETRY")
 
 
 def _depth_work_size(h: int, w: int, pixels_mp: float) -> tuple[int, int] | None:
@@ -197,14 +203,22 @@ def _parallax_note(meta):
     p = meta.get("parallax")
     if not p:
         return ""
-    if p["mode"] == "metric":
+    mode = p["mode"]
+    if mode == "metric":
         note = f" · metric {p['baseline_mm']:.1f}mm f={p['focal_px']:.0f}px"
-        if p.get("range_expand_skipped"):
-            note += " · range-expand skipped"
-        return note
-    if p["baseline_mm"] > 0:
-        return " · relative (no focal)"
-    return ""
+    elif mode == "virtual_metric":
+        note = (f" · virtual {p['baseline_mm']:.1f}mm "
+                f"{p['virtual_near_m']:.1f}-{p['virtual_far_m']:.1f}m")
+    elif p["baseline_mm"] > 0:
+        note = " · relative (no focal)"
+    else:
+        return ""
+    disp = meta.get("display")
+    if disp:
+        note += f" · plane {disp['distance_m']:.2f}m"
+    if p.get("range_expand_skipped"):
+        note += " · range-expand skipped"
+    return note
 
 
 def _status_extra(meta):
@@ -228,15 +242,17 @@ def _disocclusion_mask(meta):
 
 def _synthesize_stereo(image, depth, mask, strength, normal=None,
                      depth_processing=True, range_expand=True,
-                     focal_px=None, baseline_mm=0.0):
+                     focal_px=None, baseline_mm=0.0,
+                     screen_distance_m=0.0, virtual_near_m=0.3, virtual_far_m=10.0):
     """Synthesize the side-by-side stereo pair from a metric depth map.
 
     image: (B, H, W, C) tensor (RGBA sources keep their alpha).
     depth: (H, W) float32 CPU tensor (inf for invalid pixels).
-    focal_px / baseline_mm: metric parallax (0 baseline = strength-based).
+    focal_px / baseline_mm: calibrated parallax (0 baseline = strength-based).
+    screen_distance_m / virtual_near_m / virtual_far_m: display-contract inputs.
     Returns (stereo (C, H, 2W) CPU tensor, meta dict with convergence/max_depth_m,
-    the per-eye valid/disocclusion masks, consistency stats and the alpha_composite
-    flag).
+    the per-eye valid/disocclusion masks, consistency stats, the display contract
+    and the alpha_composite flag).
     """
     batch = image[:1]
     h, w = batch.shape[1], batch.shape[2]
@@ -277,6 +293,9 @@ def _synthesize_stereo(image, depth, mask, strength, normal=None,
             focal_px=focal_px,
             baseline_mm=baseline_mm,
             alpha=image_alpha if alpha_composite else None,
+            screen_distance_m=screen_distance_m,
+            virtual_near_m=virtual_near_m,
+            virtual_far_m=virtual_far_m,
         )
         left, right = left.cpu(), right.cpu()
     else:
@@ -288,6 +307,9 @@ def _synthesize_stereo(image, depth, mask, strength, normal=None,
             focal_px=focal_px,
             baseline_mm=baseline_mm,
             alpha=image_alpha if alpha_composite else None,
+            screen_distance_m=screen_distance_m,
+            virtual_near_m=virtual_near_m,
+            virtual_far_m=virtual_far_m,
         )
     if alpha_composite:
         alpha_l = meta["alpha_left"].unsqueeze(0).cpu()
@@ -436,9 +458,9 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                     "range_expand", options=["on", "off"], default="on",
                     display_name="Range Expand",
                     tooltip="Skip/enable the range-expansion + center-bias + push-back preparation (the step "
-                            "that pops the subject out and recedes the far field). Default on. Ignored in "
-                            "metric parallax mode (stereo_baseline_mm > 0 with a focal length): the depth "
-                            "axis must stay metric.",
+                            "that pops the subject out and recedes the far field). Default on. Ignored "
+                            "whenever stereo_baseline_mm > 0: both calibrated routes need an untouched "
+                            "depth axis.",
                 ),
                 io.Mask.Input(
                     "mask", optional=True,
@@ -456,10 +478,31 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                 io.Float.Input(
                     "stereo_baseline_mm", default=0.0, min=0.0, max=120.0, step=0.5,
                     display_name="Stereo Baseline (mm)",
-                    tooltip="Physical interocular distance for metric parallax: 0 = off "
-                            "(strength-based). When > 0 and focal_px is available, the "
-                            "per-eye shift is f*B/z and strength is ignored; range expansion "
-                            "is skipped so the depth axis stays metric.",
+                    tooltip="Physical interocular distance for calibrated parallax: 0 = off "
+                            "(strength-based). When > 0, the per-eye shift follows f*B/z: "
+                            "the focal comes from Mono To Depth, or a viewer-matched virtual "
+                            "focal is used when the backend has none. strength and range "
+                            "expansion are ignored.",
+                ),
+                io.Float.Input(
+                    "screen_distance_m", default=0.0, min=0.0, max=20.0, step=0.1,
+                    display_name="Screen Distance (m)",
+                    tooltip="Plane placement for the calibrated routes. 0 = auto: with a focal "
+                            "length the subject plane is clamped to 0.5-4 m; without one it "
+                            "stays at 1 m. The pair is synthesized for this distance; the VR "
+                            "viewer applies it from the geometry output.",
+                ),
+                io.Float.Input(
+                    "virtual_near_m", default=0.3, min=0.05, max=20.0, step=0.05,
+                    display_name="Virtual Near (m)",
+                    tooltip="No-focal route only: nearest virtual depth. Ignored when the "
+                            "backend reports a focal length.",
+                ),
+                io.Float.Input(
+                    "virtual_far_m", default=10.0, min=0.5, max=100.0, step=0.5,
+                    display_name="Virtual Far (m)",
+                    tooltip="No-focal route only: farthest virtual depth. Ignored when the "
+                            "backend reports a focal length.",
                 ),
             ],
             outputs=[
@@ -480,24 +523,35 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                             "range expansion and smoothing, what the warp actually uses): "
                             "hot = near, cool = far, black = invalid.",
                 ),
+                GeometrySocket.Output(
+                    "geometry",
+                    display_name="Geometry",
+                    tooltip="Display contract (plane distance, focal, source size) for "
+                            "ImageXR VR Viewer. Connect it so the viewer sizes and places "
+                            "the plane exactly.",
+                ),
             ],
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, depth, depth_normal=None, mask=None, strength=0.006, depth_processing="off", range_expand="on", focal_px=0.0, stereo_baseline_mm=0.0):
+    def fingerprint_inputs(cls, image, depth, depth_normal=None, mask=None, strength=0.006, depth_processing="off", range_expand="on", focal_px=0.0, stereo_baseline_mm=0.0, screen_distance_m=0.0, virtual_near_m=0.3, virtual_far_m=10.0):
         # Connected inputs (image/depth/depth_normal/mask) are skipped by the
         # framework; only the widgets that change the render need to be
         # fingerprinted. focal_px may be a link (skipped) or a literal widget.
-        return [strength, depth_processing, range_expand, stereo_baseline_mm, focal_px]
+        return [strength, depth_processing, range_expand, stereo_baseline_mm, focal_px,
+                screen_distance_m, virtual_near_m, virtual_far_m]
 
     @classmethod
-    def execute(cls, image, depth, depth_normal=None, mask=None, strength=0.006, depth_processing="off", range_expand="on", focal_px=0.0, stereo_baseline_mm=0.0) -> io.NodeOutput:
+    def execute(cls, image, depth, depth_normal=None, mask=None, strength=0.006, depth_processing="off", range_expand="on", focal_px=0.0, stereo_baseline_mm=0.0, screen_distance_m=0.0, virtual_near_m=0.3, virtual_far_m=10.0) -> io.NodeOutput:
         stereo, meta = _synthesize_stereo(image, depth, mask, strength,
                                          normal=depth_normal,
                                          depth_processing=(depth_processing != "off"),
                                          range_expand=(range_expand != "off"),
                                          focal_px=focal_px or None,
-                                         baseline_mm=stereo_baseline_mm)
+                                         baseline_mm=stereo_baseline_mm,
+                                         screen_distance_m=screen_distance_m,
+                                         virtual_near_m=virtual_near_m,
+                                         virtual_far_m=virtual_far_m)
         status = f"strength {strength:.3f} · conv {meta['convergence']:.2f}(auto) · far {meta['max_depth_m']:.1f}m(auto)"
         if meta["alpha_composite"]:
             status += " · alpha"
@@ -505,7 +559,7 @@ class ImageXR_DepthToStereo(io.ComfyNode):
         invalid = ~torch.isfinite(depth)
         depth_preview = _processed_depth_preview(meta["final_depth"], invalid).cpu()
         return io.NodeOutput(
-            _img(stereo), mask_out, _img(depth_preview),
+            _img(stereo), mask_out, _img(depth_preview), meta.get("display"),
             ui=ui.PreviewText(status + _parallax_note(meta) + _status_extra(meta)),
         )
 
@@ -554,9 +608,9 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                     "range_expand", options=["on", "off"], default="on",
                     display_name="Range Expand",
                     tooltip="Skip/enable the range-expansion + center-bias + push-back preparation (the step "
-                            "that pops the subject out and recedes the far field). Default on. Ignored in "
-                            "metric parallax mode (stereo_baseline_mm > 0 with a focal length): the depth "
-                            "axis must stay metric.",
+                            "that pops the subject out and recedes the far field). Default on. Ignored "
+                            "whenever stereo_baseline_mm > 0: both calibrated routes need an untouched "
+                            "depth axis.",
                 ),
                 io.Float.Input(
                     "pixels_mp", default=2.0, min=0.0, max=64.0, step=0.5,
@@ -575,10 +629,31 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                 io.Float.Input(
                     "stereo_baseline_mm", default=0.0, min=0.0, max=120.0, step=0.5,
                     display_name="Stereo Baseline (mm)",
-                    tooltip="Physical interocular distance for metric parallax: 0 = off "
-                            "(strength-based). When > 0 and the backend reports a focal "
-                            "length, the per-eye shift is f*B/z and strength is ignored. "
-                            "Range expansion is skipped so the depth axis stays metric.",
+                    tooltip="Physical interocular distance for calibrated parallax: 0 = off "
+                            "(strength-based). When > 0, the per-eye shift follows f*B/z: "
+                            "the focal comes from the depth backend, or a viewer-matched "
+                            "virtual focal is used when it has none. strength and range "
+                            "expansion are ignored.",
+                ),
+                io.Float.Input(
+                    "screen_distance_m", default=0.0, min=0.0, max=20.0, step=0.1,
+                    display_name="Screen Distance (m)",
+                    tooltip="Plane placement for the calibrated routes. 0 = auto: with a focal "
+                            "length the subject plane is clamped to 0.5-4 m; without one it "
+                            "stays at 1 m. The pair is synthesized for this distance; the VR "
+                            "viewer applies it from the geometry output.",
+                ),
+                io.Float.Input(
+                    "virtual_near_m", default=0.3, min=0.05, max=20.0, step=0.05,
+                    display_name="Virtual Near (m)",
+                    tooltip="No-focal route only: nearest virtual depth. Ignored when the "
+                            "backend reports a focal length.",
+                ),
+                io.Float.Input(
+                    "virtual_far_m", default=10.0, min=0.5, max=100.0, step=0.5,
+                    display_name="Virtual Far (m)",
+                    tooltip="No-focal route only: farthest virtual depth. Ignored when the "
+                            "backend reports a focal length.",
                 ),
             ],
             outputs=[
@@ -590,20 +665,26 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                     "depth",
                     tooltip="Optional. Color depth preview: hot = near, cool = far, black = invalid.",
                 ),
+                GeometrySocket.Output(
+                    "geometry",
+                    display_name="Geometry",
+                    tooltip="Display contract (plane distance, focal, source size) for "
+                            "ImageXR VR Viewer.",
+                ),
             ],
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, model, strength, pixels_mp, mask=None, depth_processing="off", range_expand="on", stereo_baseline_mm=0.0):
+    def fingerprint_inputs(cls, image, model, strength, pixels_mp, mask=None, depth_processing="off", range_expand="on", stereo_baseline_mm=0.0, screen_distance_m=0.0, virtual_near_m=0.3, virtual_far_m=10.0):
         # The default signature only carries the model filename; track size/mtime
         # of the weight file (and the shared FOV checkpoint) so that replacing a
         # same-named file also invalidates the cache. The pixel budget must be
         # part of the fingerprint or changing it leaves stale results.
         return [*fingerprint_model_files(model), pixels_mp, depth_processing, range_expand,
-                stereo_baseline_mm]
+                stereo_baseline_mm, screen_distance_m, virtual_near_m, virtual_far_m]
 
     @classmethod
-    def execute(cls, image, model, strength, pixels_mp, mask=None, depth_processing="off", range_expand="on", stereo_baseline_mm=0.0) -> io.NodeOutput:
+    def execute(cls, image, model, strength, pixels_mp, mask=None, depth_processing="off", range_expand="on", stereo_baseline_mm=0.0, screen_distance_m=0.0, virtual_near_m=0.3, virtual_far_m=10.0) -> io.NodeOutput:
         batch = image[:1]
         h, w = batch.shape[1], batch.shape[2]
         rgb = batch[0][..., :3].permute(2, 0, 1).float()
@@ -613,7 +694,10 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                                          depth_processing=(depth_processing != "off"),
                                          range_expand=(range_expand != "off"),
                                          focal_px=focal,
-                                         baseline_mm=stereo_baseline_mm)
+                                         baseline_mm=stereo_baseline_mm,
+                                         screen_distance_m=screen_distance_m,
+                                         virtual_near_m=virtual_near_m,
+                                         virtual_far_m=virtual_far_m)
         depth_img = _depth_preview(depth)
 
         focal_txt = f"f={focal:.0f}px" if focal else "f=—"
@@ -621,7 +705,7 @@ class ImageXR_MonoToStereo(io.ComfyNode):
         if meta["alpha_composite"]:
             status += " · alpha"
         return io.NodeOutput(
-            _img(stereo), _img(depth_img),
+            _img(stereo), _img(depth_img), meta.get("display"),
             ui=ui.PreviewText(status + _parallax_note(meta) + _status_extra(meta)),
         )
 
@@ -645,12 +729,19 @@ class ImageXR_VR_Viewer(io.ComfyNode):
             ),
             inputs=[
                 io.Image.Input("stereo", tooltip="Side-by-side stereo image from ImageXR Mono To Stereo."),
+                GeometrySocket.Input(
+                    "geometry", optional=True,
+                    display_name="Geometry",
+                    tooltip="Display contract from ImageXR Depth To Stereo / Mono To Stereo. "
+                            "When connected it is saved to geometry.json so the WebXR viewer "
+                            "sizes and places the plane exactly.",
+                ),
             ],
             outputs=[],
         )
 
     @classmethod
-    def execute(cls, stereo) -> io.NodeOutput:
+    def execute(cls, stereo, geometry=None) -> io.NodeOutput:
         st = stereo[:1][0].permute(2, 0, 1).float()  # (3, H, 2W)
         h, w2 = st.shape[1], st.shape[2]
         w = w2 // 2
@@ -661,6 +752,20 @@ class ImageXR_VR_Viewer(io.ComfyNode):
         os.makedirs(out_dir, exist_ok=True)
         left_file = _save_png(lb, os.path.join(out_dir, "left.png"))
         right_file = _save_png(rb, os.path.join(out_dir, "right.png"))
+
+        # Display contract: the WebXR viewer reads this next to the eye images.
+        # A run without geometry removes a stale file so an old contract is
+        # never applied to a new pair.
+        geom_path = os.path.join(out_dir, "geometry.json")
+        if geometry is None:
+            if os.path.exists(geom_path):
+                try:
+                    os.remove(geom_path)
+                except OSError:
+                    pass
+        else:
+            with open(geom_path, "w", encoding="utf-8") as f:
+                json.dump(geometry, f, indent=2)
 
         # 平板预览：在汇合缝隙处加一条黑色分隔线，把硬切变成刻意的分界
         # (VR 配对图 left/right.png 保留原始无缝内容)
@@ -673,6 +778,8 @@ class ImageXR_VR_Viewer(io.ComfyNode):
         stereo_file = _save_png(stereo_preview, os.path.join(out_dir, "stereo.png"))
 
         status = f"{w}x{h} · VR pair in output/{LATEST_DIR}"
+        if geometry:
+            status += f" · plane {geometry.get('distance_m', 0.0):.2f}m"
         return io.NodeOutput(ui={
             "left_file": [left_file],
             "right_file": [right_file],

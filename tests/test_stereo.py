@@ -381,6 +381,41 @@ class MetricParallaxTest(unittest.TestCase):
             image, z, strength=0.006, focal_px=800.0, baseline_mm=0.0)
         self.assertEqual(meta["parallax"]["mode"], "relative")
 
+    def test_metric_ignores_range_expand(self):
+        torch.manual_seed(8)
+        h, w = 48, 64
+        z = torch.full((h, w), 5.0)
+        z[:, 32:] = 1.0
+        image = torch.rand(3, h, w)
+        _, _, on = stereo.synthesize_stereo(
+            image, z, strength=0.006, focal_px=100.0, baseline_mm=63.5,
+            range_expand=True)
+        _, _, off = stereo.synthesize_stereo(
+            image, z, strength=0.006, focal_px=100.0, baseline_mm=63.5,
+            range_expand=False)
+        self.assertTrue(on["parallax"]["range_expand_skipped"])
+        self.assertFalse(off["parallax"]["range_expand_skipped"])
+        self.assertTrue(torch.equal(on["final_depth"], off["final_depth"]))
+        # The depth axis stays inside the normalized range (no expansion).
+        self.assertGreaterEqual(float(on["final_depth"].min()), -1e-5)
+        self.assertLessEqual(float(on["final_depth"].max()), 1.0 + 1e-5)
+
+        # Relative mode still applies the expansion.
+        _, _, rel_on = stereo.synthesize_stereo(
+            image, z, strength=0.006, range_expand=True)
+        _, _, rel_off = stereo.synthesize_stereo(
+            image, z, strength=0.006, range_expand=False)
+        self.assertFalse(torch.equal(rel_on["final_depth"], rel_off["final_depth"]))
+
+    def test_metric_uniform_depth_no_shift(self):
+        torch.manual_seed(9)
+        z = torch.full((32, 48), 2.0)
+        image = torch.rand(3, 32, 48)
+        left, right, meta = stereo.synthesize_stereo(
+            image, z, focal_px=100.0, baseline_mm=63.5, range_expand=True)
+        self.assertAlmostEqual(meta["parallax"]["max_shift_px"], 0.0, places=6)
+        self.assertTrue(torch.equal(left, right))
+
 
 class HoleFillTest(unittest.TestCase):
     def test_farther_side_wins(self):

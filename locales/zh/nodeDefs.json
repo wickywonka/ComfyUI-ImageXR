@@ -70,7 +70,7 @@
       },
       "range_expand": {
         "name": "范围扩展",
-        "tooltip": "开关 range-expansion + center-bias + push-back 准备环节（让主体弹出、远处回收）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。"
+        "tooltip": "开关 range-expansion + center-bias + push-back 准备环节（让主体弹出、远处回收）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。度量视差模式（立体基线 > 0 且焦距可用）下本项被忽略：深度轴必须保持度量。"
       },
       "focal_px": {
         "name": "焦距（像素）",
@@ -78,7 +78,7 @@
       },
       "stereo_baseline_mm": {
         "name": "立体基线（毫米）",
-        "tooltip": "度量视差的双目基线：0 = 关闭（strength 模式）。大于 0 且焦距可用时，单眼位移为 f×B/z，strength 被忽略。"
+        "tooltip": "度量视差的双目基线：0 = 关闭（strength 模式）。大于 0 且焦距可用时，单眼位移为 f×B/z，strength 被忽略；该模式跳过 range-expand，深度轴保持度量。"
       }
     },
     "outputs": {
@@ -127,11 +127,11 @@
       },
       "range_expand": {
         "name": "范围扩展",
-        "tooltip": "开关 range-expansion + center-bias + push-back 准备环节（让主体弹出、远处回收）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。"
+        "tooltip": "开关 range-expansion + center-bias + push-back 准备环节（让主体弹出、远处回收）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。度量视差模式（立体基线 > 0 且焦距可用）下本项被忽略：深度轴必须保持度量。"
       },
       "stereo_baseline_mm": {
         "name": "立体基线（毫米）",
-        "tooltip": "度量视差的双目基线：0 = 关闭（strength 模式）。大于 0 且后端提供焦距时，单眼位移为 f×B/z，strength 被忽略。"
+        "tooltip": "度量视差的双目基线：0 = 关闭（strength 模式）。大于 0 且后端提供焦距时，单眼位移为 f×B/z，strength 被忽略；该模式跳过 range-expand，深度轴保持度量。"
       }
     },
     "outputs": {

@@ -198,7 +198,10 @@ def _parallax_note(meta):
     if not p:
         return ""
     if p["mode"] == "metric":
-        return f" · metric {p['baseline_mm']:.1f}mm f={p['focal_px']:.0f}px"
+        note = f" · metric {p['baseline_mm']:.1f}mm f={p['focal_px']:.0f}px"
+        if p.get("range_expand_skipped"):
+            note += " · range-expand skipped"
+        return note
     if p["baseline_mm"] > 0:
         return " · relative (no focal)"
     return ""
@@ -433,7 +436,9 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                     "range_expand", options=["on", "off"], default="on",
                     display_name="Range Expand",
                     tooltip="Skip/enable the range-expansion + center-bias + push-back preparation (the step "
-                            "that pops the subject out and recedes the far field). Default on.",
+                            "that pops the subject out and recedes the far field). Default on. Ignored in "
+                            "metric parallax mode (stereo_baseline_mm > 0 with a focal length): the depth "
+                            "axis must stay metric.",
                 ),
                 io.Mask.Input(
                     "mask", optional=True,
@@ -453,7 +458,8 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                     display_name="Stereo Baseline (mm)",
                     tooltip="Physical interocular distance for metric parallax: 0 = off "
                             "(strength-based). When > 0 and focal_px is available, the "
-                            "per-eye shift is f*B/z and strength is ignored.",
+                            "per-eye shift is f*B/z and strength is ignored; range expansion "
+                            "is skipped so the depth axis stays metric.",
                 ),
             ],
             outputs=[
@@ -548,7 +554,9 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                     "range_expand", options=["on", "off"], default="on",
                     display_name="Range Expand",
                     tooltip="Skip/enable the range-expansion + center-bias + push-back preparation (the step "
-                            "that pops the subject out and recedes the far field). Default on.",
+                            "that pops the subject out and recedes the far field). Default on. Ignored in "
+                            "metric parallax mode (stereo_baseline_mm > 0 with a focal length): the depth "
+                            "axis must stay metric.",
                 ),
                 io.Float.Input(
                     "pixels_mp", default=2.0, min=0.0, max=64.0, step=0.5,
@@ -569,7 +577,8 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                     display_name="Stereo Baseline (mm)",
                     tooltip="Physical interocular distance for metric parallax: 0 = off "
                             "(strength-based). When > 0 and the backend reports a focal "
-                            "length, the per-eye shift is f*B/z and strength is ignored.",
+                            "length, the per-eye shift is f*B/z and strength is ignored. "
+                            "Range expansion is skipped so the depth axis stays metric.",
                 ),
             ],
             outputs=[

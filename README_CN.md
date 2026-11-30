@@ -34,9 +34,9 @@
 
 - **model**：深度模型权重。节点仅列出 `models/depth/` 目录中实际存在的文件；不提供默认选项。
 - **strength**（默认 0.006）：前景弹出幅度，取值约为 0.004（弱）/ 0.006（中）/ 0.009（强），以图像较短边的比例表示。
-- **range_expand**（默认 `on`）：控制 range-expansion + center-bias + push-back 准备环节（让主体弹出并把远处压回去）。关闭时跳过该环节，直接用 percentile 归一化的深度（+ 可选 normal 融合）参与 warp。
+- **range_expand**（默认 `on`）：控制 range-expansion + center-bias + push-back 准备环节（让主体弹出并把远处压回去）。关闭时跳过该环节，直接用 percentile 归一化的深度（+ 可选 normal 融合）参与 warp。度量视差模式（`stereo_baseline_mm > 0` 且焦距可用）下本项被忽略。
 - **pixels_mp**（默认 2.0，0 表示不缩放）：深度估计阶段的工作分辨率预算，单位为百万像素。图片缩放至该预算后用于测深度，立体渲染仍使用原始尺寸。
-- **stereo_baseline_mm**（默认 0，即关闭）：度量视差的双目基线。大于 0 且 `focal_px` 可用时，单眼位移改为物理几何 f×B/z（z 为度量深度），此时 `strength` 被忽略。用于替代任意强度的相对视差。
+- **stereo_baseline_mm**（默认 0，即关闭）：度量视差的双目基线。大于 0 且 `focal_px` 可用时，单眼位移改为物理几何 f×B/z（z 为度量深度），此时 `strength` 被忽略。该模式会跳过 range-expand 与远端 tanh 压缩，保持深度轴为度量。用于替代任意强度的相对视差。
 - **depth_processing**（默认 off）：开关 RGB-guided bilateral + edge-adaptive-blur 预处理链（默认关闭，仅使用 percentile 归一化 + 可选 normal 融合）。
 
 ## 深度模型

@@ -38,9 +38,9 @@ When both are connected, the mask takes priority, and the output is RGB.
 - **model**: depth model weights. The node only lists files that actually exist in the `models/depth/` directory; no default option is provided.
 - **strength** (default 0.006): foreground pop-out magnitude, roughly 0.004 (weak) / 0.006 (medium) / 0.009 (strong), expressed as a fraction of the shorter image dimension.
 - **pixels_mp** (default 2.0, 0 means no scaling): the working resolution budget (in megapixels) for the depth estimation stage. The image is scaled to this budget before depth estimation; stereo rendering still uses the original size.
-- **stereo_baseline_mm** (default 0, off): physical interocular distance for metric parallax. When > 0 and `focal_px` is available, the per-eye shift becomes the physical f*B/z (z = metric depth) and `strength` is ignored.
+- **stereo_baseline_mm** (default 0, off): physical interocular distance for metric parallax. When > 0 and `focal_px` is available, the per-eye shift becomes the physical f*B/z (z = metric depth) and `strength` is ignored. Range expansion and the far-disparity knee are skipped in this mode so the depth axis stays metric.
 - **depth_processing** (default off): turns the RGB-guided bilateral + edge-adaptive-blur preparation chain on/off (skipped by default, keeping percentile normalization + optional normal fusion).
-- **range_expand** (default on): turns the range-expansion + center-bias + push-back preparation on/off (pops the subject out and recedes the far field). Turn it off to feed the percentile-normalized depth (+ optional normal fusion) directly to the warp.
+- **range_expand** (default on): turns the range-expansion + center-bias + push-back preparation on/off (pops the subject out and recedes the far field). Turn it off to feed the percentile-normalized depth (+ optional normal fusion) directly to the warp. Ignored in metric parallax mode (`stereo_baseline_mm` > 0 with a focal length).
 
 ## Depth models
 

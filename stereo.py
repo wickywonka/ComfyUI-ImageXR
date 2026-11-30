@@ -583,7 +583,8 @@ def synthesize_stereo(
             edge-adaptive-blur preparation chain (percentile normalization and
             normal fusion still apply). The normal fusion at the warp stage always applies.
         range_expand: when False, skips the range-expansion + center-bias / push-back preparation
-            (the warp uses the percentile-normalized depth directly).
+            (the warp uses the percentile-normalized depth directly). Ignored in
+            metric parallax mode: f*B/z needs the depth axis untouched.
         focal_px: focal length in source-image pixels, or None. With
             baseline_mm > 0 the per-eye shift is derived from the physical
             stereo geometry instead of `strength`; `strength` is ignored.
@@ -627,9 +628,15 @@ def synthesize_stereo(
     # enhancement and smoothing), not from the raw percentile depth. The
     # range is then expanded around the screen plane: the mid-distance (the
     # band around the plane) is protected, while far distances recede harder.
+    #
+    # Metric parallax needs an untouched depth axis: range expansion and the
+    # far-disparity knee both remap d, which would turn f*B/z into the physical
+    # disparity of the remapped depth. Skip them in metric mode; the shift cap
+    # bounds extreme values instead.
+    metric = bool(focal_px and focal_px > 0 and baseline_mm > 0)
     if convergence is None:
         convergence = _subject_median(d, fg)
-    if range_expand:
+    if range_expand and not metric:
         x = d - convergence                            # positive = near side
         near = torch.clamp(x, min=0.0)                 # pop-out side
         mid = torch.clamp(x, max=0.0)                  # protected mid-distance (slope 1)
@@ -647,12 +654,10 @@ def synthesize_stereo(
             _center_bias = float(meta_final_depth.mean()) - convergence
         meta_final_depth = meta_final_depth - _center_bias
         d = meta_final_depth - DEPTH_PUSH_BACK
-    d = _compress_far_disparity(d, convergence)
+    if not metric:
+        d = _compress_far_disparity(d, convergence)
     edgeW = _edge_fade(image.shape[-1], device)
 
-    # Metric parallax: f*B/z (parallel cameras) when both a focal length and a
-    # physical baseline are known; otherwise the strength-relative shift.
-    metric = bool(focal_px and focal_px > 0 and baseline_mm > 0)
     shift_px = None
     if metric:
         span = min(image.shape[-2], image.shape[-1])
@@ -694,6 +699,7 @@ def synthesize_stereo(
             "focal_px": float(focal_px) if (focal_px and focal_px > 0) else None,
             "baseline_mm": float(baseline_mm),
             "max_shift_px": float(shift_px.abs().max()) if shift_px is not None else None,
+            "range_expand_skipped": bool(metric and range_expand),
         },
         "consistency": {
             "mean": consistency_mean,

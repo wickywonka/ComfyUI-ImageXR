@@ -33,8 +33,8 @@
 ## 参数
 
 - **model**：深度模型权重。节点仅列出 `models/depth/` 目录中实际存在的文件；不提供默认选项。
-- **strength**（默认 0.006）：前景弹出幅度，取值约为 0.004（弱）/ 0.006（中）/ 0.009（强），以图像较短边的比例表示。仅在 `stereo_baseline_mm = 0` 时生效。
-- **range_expand**（默认 `on`）：控制 range-expansion + center-bias + push-back 准备环节（让主体弹出并把远处压回去）。关闭时跳过该环节，直接用 percentile 归一化的深度（+ 可选 normal 融合）参与 warp。`stereo_baseline_mm > 0` 时本项被忽略：两条标定路线都要求未改写的深度轴。
+- **strength**（默认 0.006）：视差尺度，以图像较短边的比例表示；range-expand 会放大近端，实际峰值可超过该值。0.004（弱）/ 0.006（中）/ 0.009（强）。仅在 `stereo_baseline_mm = 0` 时生效。
+- **range_expand**（默认 `on`）：控制 range-expansion + center-bias + push-back 准备环节（近端放大、远端压缩后整体后退）。关闭时跳过该环节，直接用 percentile 归一化的深度（+ 可选 normal 融合）参与 warp。`stereo_baseline_mm > 0` 时本项被忽略：两条标定路线都要求未改写的深度轴。
 - **pixels_mp**（默认 2.0，0 表示不缩放）：深度估计阶段的工作分辨率预算，单位为百万像素。图片缩放至该预算后用于测深度，立体渲染仍使用原始尺寸。
 - **stereo_baseline_mm**（默认 0，即关闭）：标定视差的双目基线。大于 0 时单眼位移按 f×B/z 生成：焦距来自 Mono To Depth；后端无焦距（DA3 / PXDepth）时使用与 viewer 匹配的虚拟焦距。该模式跳过 range-expand 与远端 tanh 压缩。
 - **screen_distance_m**（默认 0 = 自动）：平面放置距离。有焦距时自动取主体平面并夹紧在 0.5–4 m；无焦距时固定 1 m。手动值优先（0.2–10 m），立体图按该距离生成。

@@ -162,7 +162,7 @@ class EdgeSuppressTest(unittest.TestCase):
 class MergeStretchTest(unittest.TestCase):
     def test_overall_stretch_removed(self):
         self.assertFalse(hasattr(stereo, "_overall_stretch"))
-        self.assertEqual(stereo.DEPTH_EXPAND_NEAR, 3.0)
+        self.assertEqual(stereo.DEPTH_NEAR_SLOPE, 3.0)
 
     def _depth(self):
         h = w = 64
@@ -211,7 +211,7 @@ class FarDisparityTest(unittest.TestCase):
         self.assertAlmostEqual(float(out[0]), conv, places=6)
 
     def test_far_slope_value(self):
-        self.assertEqual(stereo.DEPTH_EXPAND_FAR, 0.8)
+        self.assertEqual(stereo.DEPTH_FAR_SLOPE, 0.8)
 
     def test_weak_compression_preserves_detail(self):
         # A bookshelf on a far wall sits at moderate far distance; the weak cap

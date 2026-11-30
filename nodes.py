@@ -445,8 +445,9 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                                   tooltip="Unit normal payload from ImageXR Mono To Depth (MoGe only)."),
                 io.Float.Input(
                     "strength", default=0.006, min=0.002, max=0.030, step=0.001,
-                    tooltip="Max disparity as a fraction of the shorter image dimension. "
-                            "0.004 weak / 0.006 mid / 0.009 strong.",
+                    tooltip="Nominal disparity scale as a fraction of the shorter image "
+                            "dimension. Range expansion amplifies the near side, so the "
+                            "effective peak can exceed it. 0.004 weak / 0.006 mid / 0.009 strong.",
                 ),
                 io.Combo.Input(
                     "depth_processing", options=["on", "off"], default="off",
@@ -457,10 +458,10 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                 io.Combo.Input(
                     "range_expand", options=["on", "off"], default="on",
                     display_name="Range Expand",
-                    tooltip="Skip/enable the range-expansion + center-bias + push-back preparation (the step "
-                            "that pops the subject out and recedes the far field). Default on. Ignored "
-                            "whenever stereo_baseline_mm > 0: both calibrated routes need an untouched "
-                            "depth axis.",
+                    tooltip="Skip/enable the range-expansion + center-bias + push-back preparation (it "
+                            "amplifies the near side, compresses the far disparity, then pushes the whole "
+                            "scene back). Default on. Ignored whenever stereo_baseline_mm > 0: both "
+                            "calibrated routes need an untouched depth axis.",
                 ),
                 io.Mask.Input(
                     "mask", optional=True,
@@ -520,7 +521,7 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                     "depth_preview",
                     display_name="Final Depth Preview",
                     tooltip="Color preview of the final processed depth (post normalization, "
-                            "range expansion and smoothing, what the warp actually uses): "
+                            "optional range expansion and smoothing, what the warp actually uses): "
                             "hot = near, cool = far, black = invalid.",
                 ),
                 GeometrySocket.Output(
@@ -595,8 +596,9 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                 *_model_combo(),
                 io.Float.Input(
                     "strength", default=0.006, min=0.002, max=0.030, step=0.001,
-                    tooltip="Max disparity as a fraction of the shorter image dimension. "
-                            "0.004 weak / 0.006 mid / 0.009 strong.",
+                    tooltip="Nominal disparity scale as a fraction of the shorter image "
+                            "dimension. Range expansion amplifies the near side, so the "
+                            "effective peak can exceed it. 0.004 weak / 0.006 mid / 0.009 strong.",
                 ),
                 io.Combo.Input(
                     "depth_processing", options=["on", "off"], default="off",
@@ -607,10 +609,10 @@ class ImageXR_MonoToStereo(io.ComfyNode):
                 io.Combo.Input(
                     "range_expand", options=["on", "off"], default="on",
                     display_name="Range Expand",
-                    tooltip="Skip/enable the range-expansion + center-bias + push-back preparation (the step "
-                            "that pops the subject out and recedes the far field). Default on. Ignored "
-                            "whenever stereo_baseline_mm > 0: both calibrated routes need an untouched "
-                            "depth axis.",
+                    tooltip="Skip/enable the range-expansion + center-bias + push-back preparation (it "
+                            "amplifies the near side, compresses the far disparity, then pushes the whole "
+                            "scene back). Default on. Ignored whenever stereo_baseline_mm > 0: both "
+                            "calibrated routes need an untouched depth axis.",
                 ),
                 io.Float.Input(
                     "pixels_mp", default=2.0, min=0.0, max=64.0, step=0.5,

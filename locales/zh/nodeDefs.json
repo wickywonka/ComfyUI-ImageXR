@@ -54,7 +54,7 @@
       },
       "strength": {
         "name": "强度",
-        "tooltip": "最大视差，以图像较短边的比例表示。0.004 弱 / 0.006 中 / 0.009 强。"
+        "tooltip": "视差尺度，以图像较短边的比例表示；range-expand 会放大近端，实际峰值可超过该值。0.004 弱 / 0.006 中 / 0.009 强。"
       },
       "mask": {
         "name": "掩码",
@@ -70,7 +70,7 @@
       },
       "range_expand": {
         "name": "范围扩展",
-        "tooltip": "开关 range-expansion + center-bias + push-back 准备环节（让主体弹出、远处回收）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。立体基线 > 0 时本项被忽略：两条标定路线都要求未改写的深度轴。"
+        "tooltip": "开关 range-expansion + center-bias + push-back 准备环节（近端放大、远端压缩后整体后退）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。立体基线 > 0 时本项被忽略：两条标定路线都要求未改写的深度轴。"
       },
       "focal_px": {
         "name": "焦距（像素）",
@@ -127,7 +127,7 @@
       },
       "strength": {
         "name": "强度",
-        "tooltip": "最大视差，以图像较短边的比例表示。0.004 弱 / 0.006 中 / 0.009 强。"
+        "tooltip": "视差尺度，以图像较短边的比例表示；range-expand 会放大近端，实际峰值可超过该值。0.004 弱 / 0.006 中 / 0.009 强。"
       },
       "pixels_mp": {
         "name": "像素预算",
@@ -143,7 +143,7 @@
       },
       "range_expand": {
         "name": "范围扩展",
-        "tooltip": "开关 range-expansion + center-bias + push-back 准备环节（让主体弹出、远处回收）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。立体基线 > 0 时本项被忽略：两条标定路线都要求未改写的深度轴。"
+        "tooltip": "开关 range-expansion + center-bias + push-back 准备环节（近端放大、远端压缩后整体后退）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。立体基线 > 0 时本项被忽略：两条标定路线都要求未改写的深度轴。"
       },
       "stereo_baseline_mm": {
         "name": "立体基线（毫米）",

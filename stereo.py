@@ -13,23 +13,25 @@ except ImportError:
 
 MIN_DEPTH_M = 0.02
 
-# 整体推深：range 扩充后、warp 前，把所有归一化深度值平移 -DEPTH_PUSH_BACK。
-# 屏幕平面不动（convergence 不变），整体内容稍微向里推——让图像略贴近屏幕平面后方，
+# 整体推深：range 扩充与重心修正后、warp 前，把所有归一化深度值平移 -DEPTH_PUSH_BACK。
+# 收敛值 c 不变，零视差平面留在原位，内容整体相对屏幕平面后退 0.05，
 # 同时保留足够的近端 pop-out 幅度。隐藏的固定值，不暴露为节点输入。
 DEPTH_PUSH_BACK = 0.05
 
-# 总深度范围扩充：在收敛平面（屏幕平面）上把深度分布拉宽——近距离（pop-out）扩充、
-# 中距离保持 slope 1（不拉伸），远距离按更激进的斜率拉远。屏幕平面位置不变。
+# 总深度范围整形：以收敛平面（屏幕平面）为轴——
+# 近端（d > c）按 DEPTH_NEAR_SLOPE 放大，中距离在保护带内保持斜率 1（不拉伸），
+# 远端超出保护带后斜率降到 DEPTH_FAR_SLOPE（<1，视差幅度被压缩，避免远端过强）。
+# 屏幕平面的位置不变；随后整体重心修正并后退 DEPTH_PUSH_BACK。
 # 隐藏常量，不暴露为节点输入。
-# 中距离保护带半径（归一化单位）：conv 以下 0.20 内 slope = 1，超出后以 FAR 拉远。
+# 中距离保护带半径（归一化单位）：conv 以下 0.20 内 slope = 1，超出后按 DEPTH_FAR_SLOPE 压缩。
 DEPTH_EXPAND_BAND = 0.20
-# 平滑带宽：带边缘处的斜率从 1 到 FAR 用平滑阶梯过渡，避免可见断层。
+# 平滑带宽：带边缘处的斜率从 1 到 DEPTH_FAR_SLOPE 用平滑阶梯过渡，避免可见断层。
 DEPTH_EXPAND_BLEND = 0.10
-# 近距离 pop-out 斜率：d > conv 时实际斜率为该值。合并了原整体拉伸的近端增益。
-DEPTH_EXPAND_NEAR = 3.0
-# 远距离扩充因子：超出保护带后的斜率。1.0 = 不放大（基准斜率 1），
-# >1 拉远、<1 压缩。远端物体（如远墙书架）的局部层次按该斜率保留。
-DEPTH_EXPAND_FAR = 0.8
+# 近距离 pop-out 斜率：d > conv 时实际斜率为该值。
+DEPTH_NEAR_SLOPE = 3.0
+# 远端斜率：超出保护带后的斜率。<1 = 视差幅度压缩（当前值），>1 = 拉远。
+# 远端物体（如远墙书架）的局部层次按该斜率保留。
+DEPTH_FAR_SLOPE = 0.8
 
 # 边缘带视差抑制上限：edge_map=1 处仍保留 (1-该值) 的视差。
 # 过低会钉住剪影、损失主体轮廓立体感；过高会放宽背景渗入。隐藏常量。
@@ -301,9 +303,12 @@ def _edge_fade(w: int, device) -> torch.Tensor:
 
 
 def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
-              reach: int, w: int, u: torch.Tensor) -> torch.Tensor:
-    """Occlusion-aware crossing scan for one block of rows; returns the float
-    source-x column index per (block-row, column).
+              reach: int, w: int, u: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Occlusion-aware crossing scan for one block of rows.
+
+    Returns (source_x, has_crossing, picked_depth) per (block-row, column):
+    the float source column, whether a trusted crossing was found, and the
+    source depth at that crossing (nearer = 1).
 
     A crossing is trusted only when the shift changes gradually across its tap
     pair: a depth discontinuity makes the linear interpolation produce a root
@@ -416,10 +421,11 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
                aux: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Occlusion-aware inverse gather for both eyes, sharing the row-wise gathers.
 
-    For each output column u, solve  e(t) = t + K*(d(u+t) - conv) = 0  over the
-    disparity span and keep the crossing with the NEAREST (largest) depth — that
-    is what occlusion means. Ported from the reference app's offset-search +
-    Newton refine, done in one vectorised scan (still image, no temporal).
+    For each output column u, solve  e(t) = t + a(u+t) = 0  over the disparity
+    span and keep the crossing with the NEAREST (largest) depth — that is what
+    occlusion means. a is the signed left-eye shift (strength or metric).
+    Ported from the reference app's offset-search + Newton refine, done in one
+    vectorised scan (still image, no temporal).
 
     edge_map (a 0..1 ramp, high along hard depth boundaries) is only an
     auxiliary stabiliser: it shrinks the shift near silhouettes so the crossing
@@ -598,11 +604,10 @@ def _metric_shift(d: torch.Tensor, depth_lo: torch.Tensor, depth_hi: torch.Tenso
     so at metric depth z the signed half-shift is
     0.5*f*B*(1/z - 1/z_conv), where z_conv is the metric depth of the screen
     plane. The depth is recovered from the same log-percentile transform that
-    built d, so relief and range expansion carry through unchanged.
-
-    Kept as the convenience wrapper for callers that only know the normalized
-    convergence; the calibrated pipeline passes an explicit screen distance to
-    _disparity_shift instead.
+    built d, so relief and smoothing carry through. The calibrated pipeline
+    skips range expansion and passes an explicit screen distance to
+    _disparity_shift, so this wrapper is only for callers that know the
+    normalized convergence.
     """
     z = _z_from_normalized(d, depth_lo, depth_hi)
     screen = math.exp(-(float(depth_lo) + convergence * float(depth_hi - depth_lo)))
@@ -636,9 +641,10 @@ def synthesize_stereo(
       - edge-adaptive Gaussian (interior full smooth, silhouettes keep their
         depth so the contour stays crisp)
       - range expansion around the screen plane (auto: subject median;
-        explicit value kept): near distances pop out harder, the mid-distance
-        is protected at slope 1 while far distances recede harder, then the
-        scene recedes by DEPTH_PUSH_BACK
+        explicit value kept): the near side is multiplied, the mid-distance
+        stays at slope 1 inside a protection band, and the far side is
+        compressed beyond the band (slope < 1); the range is then re-centered
+        on the subject and pushed back by DEPTH_PUSH_BACK
       - per-pixel shift = eye * 0.5 * strength * (d - convergence), solved
         occlusion-aware (nearest-depth crossing wins); with a focal length and
         a stereo baseline the shift comes from f*B*(1/z - 1/D); without a
@@ -648,8 +654,10 @@ def synthesize_stereo(
     Args:
         image: (3, H, W) float in [0, 1].
         depth: (H, W) metric depth, meters. inf/NaN (sky) clamped to max_depth_m.
-        strength: max total disparity as a fraction of the shorter image
-            dimension. 0.004 weak / 0.006 mid / 0.009 strong (reference presets).
+        strength: nominal disparity scale as a fraction of the shorter image
+            dimension (0.004 weak / 0.006 mid / 0.009 strong). Range expansion
+            multiplies the near side, so the effective peak disparity can
+            exceed this nominal value.
         convergence: depth (0=far, 1=near) that sits exactly on the screen
             plane; nearer pops out, farther recedes. None = auto (median of the
             final normalized depth over the foreground region).
@@ -730,18 +738,17 @@ def synthesize_stereo(
         mid = torch.clamp(x, max=0.0)                  # protected mid-distance (slope 1)
         far_over = torch.clamp(-x - DEPTH_EXPAND_BAND, min=0.0)
         t = (far_over / DEPTH_EXPAND_BLEND).clamp(0.0, 1.0)
-        far_extra = far_over * (DEPTH_EXPAND_FAR - 1.0) * t
-        meta_final_depth = convergence + near * DEPTH_EXPAND_NEAR + mid - far_extra
-        # Re-center the expanded range so the subject sits on the screen plane:
-        # range expansion can push global stats far below the plane (e.g. heavy
+        far_extra = far_over * (DEPTH_FAR_SLOPE - 1.0) * t
+        shaped_depth = convergence + near * DEPTH_NEAR_SLOPE + mid - far_extra
+        # Re-center the reshaped range so the subject sits on the screen plane:
+        # the shaping can push global stats far below the plane (e.g. heavy
         # far background), which would bias every warp shift in one direction.
         subj_mask = fg.bool() if fg is not None else (d > 0.5)
         if subj_mask.sum().item() >= 100:
-            _center_bias = float(meta_final_depth[subj_mask].mean()) - convergence
+            center_bias = float(shaped_depth[subj_mask].mean()) - convergence
         else:
-            _center_bias = float(meta_final_depth.mean()) - convergence
-        meta_final_depth = meta_final_depth - _center_bias
-        d = meta_final_depth - DEPTH_PUSH_BACK
+            center_bias = float(shaped_depth.mean()) - convergence
+        d = shaped_depth - center_bias - DEPTH_PUSH_BACK
     if not calibrated:
         d = _compress_far_disparity(d, convergence)
     edgeW = _edge_fade(image.shape[-1], device)

@@ -318,6 +318,55 @@ def _edge_suppress(d: torch.Tensor, width: int = 13) -> torch.Tensor:
     return _gaussian_blur(w, sigma=4.0, kernel_size=width)
 
 
+
+def _fill_exposure_band(x_final: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    """Fill exposure-band columns (no crossing) with the nearest valid
+    shifted source position, instead of the identity fill.
+
+    Only rows that actually have holed columns are touched. For each such
+    row, missing columns are interpolated from the nearest valid shifted
+    source positions, holding the edge values at either side.
+
+    Args:
+        x_final: (H, W) float, the per-output-column source-x index.
+        valid: (H, W) bool, True where a crossing was found.
+
+    Returns:
+        (H, W) float, with exposure-band columns filled from valid neighbors.
+    """
+    out = x_final.clone()
+    device = x_final.device
+    w = x_final.shape[-1]
+
+    for r in torch.nonzero((~valid).any(dim=1)).flatten().tolist():
+        row_valid = valid[r]
+        idx = torch.nonzero(row_valid).flatten()
+        if idx.numel() == 0:
+            continue
+        if idx.numel() == 1:
+            out[r, ~row_valid] = x_final[r, idx[0]]
+            continue
+        # Unique valid targets: (idx_col, value). Gather interpolation via F.interpolate.
+        valid_vals = x_final[r, idx]
+        # Fill leading columns (left of first valid) with the first valid value.
+        head_cols = idx[0].item()
+        if head_cols > 0:
+            out[r, :int(head_cols)] = valid_vals[0]
+        # Fill trailing columns (right of last valid) with the last valid value.
+        tail_cols = idx[-1].item()
+        if tail_cols < w - 1:
+            out[r, int(tail_cols) + 1:] = valid_vals[-1]
+        # Fill interior holes by linear interpolation between nearest valid targets.
+        tail_mask = valid[r, int(head_cols):int(tail_cols) + 1]
+        interior = torch.nonzero(~tail_mask).flatten() + head_cols
+        for c in interior.tolist():
+            # nearest left and right valid neighbors
+            left_idx = idx[idx < c].max()
+            right_idx = idx[idx > c].min()
+            out[r, c] = x_final[r, left_idx] * (right_idx - c) / (right_idx - left_idx) +                         x_final[r, right_idx] * (c - left_idx) / (right_idx - left_idx)
+    return out
+
+
 def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
                conv_z: float, strength: float, edgeW: torch.Tensor,
                chunk_rows: int | None = None,
@@ -428,6 +477,9 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
 
     gy = (torch.arange(h, device=device, dtype=torch.float32).view(-1, 1).expand(h, w)
           * 2.0 / max(h - 1, 1)) - 1.0
+
+    x_final_l = _fill_exposure_band(x_final_l, valid_l)
+    x_final_r = _fill_exposure_band(x_final_r, valid_r)
 
     outs = []
     for x_final in (x_final_l, x_final_r):

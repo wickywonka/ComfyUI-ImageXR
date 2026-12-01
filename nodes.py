@@ -207,13 +207,16 @@ def _disocclusion_mask(meta):
 
 
 def _synthesize_stereo(image, depth, mask, strength, normal=None,
-                     depth_processing=True, range_expand=True,
+                     focal_px=None, depth_processing=True, range_expand=True,
                      gate_refine=False, adaptive_reach=False,
-                     depth_mapping="raw"):
+                     depth_mapping="raw", ipd_mm=63.0, auto_strength=True):
     """Synthesize the side-by-side stereo pair from a metric depth map.
 
     image: (B, H, W, C) tensor (RGBA sources keep their alpha).
     depth: (H, W) float32 CPU tensor (inf for invalid pixels).
+    focal_px: optional focal length in pixels from the depth estimator; when
+        provided the strict warp uses the physical f_px * (ipd_mm/1000) scale
+        instead of the flat stylized scale.
     Returns (stereo (C, H, 2W) CPU tensor, meta dict with convergence/max_depth_m,
     the per-eye valid/disocclusion masks, consistency stats and the alpha_composite
     flag).
@@ -257,6 +260,9 @@ def _synthesize_stereo(image, depth, mask, strength, normal=None,
             gate_refine=gate_refine,
             adaptive_reach=adaptive_reach,
             depth_mapping=depth_mapping,
+            focal_px=focal_px,
+            ipd_mm=ipd_mm,
+            auto_strength=auto_strength,
         )
         left, right = left.cpu(), right.cpu()
     else:
@@ -268,6 +274,9 @@ def _synthesize_stereo(image, depth, mask, strength, normal=None,
             gate_refine=gate_refine,
             adaptive_reach=adaptive_reach,
             depth_mapping=depth_mapping,
+            focal_px=focal_px,
+            ipd_mm=ipd_mm,
+            auto_strength=auto_strength,
         )
     if alpha_composite:
         alpha = fg_src.unsqueeze(0)  # (1, H, W)
@@ -358,7 +367,7 @@ class ImageXR_MonoToDepth(io.ComfyNode):
             status += " · normal"
         normal_img = _normal_preview(normal, h, w)
         return io.NodeOutput(
-            depth, _img(depth_img), normal, _img(normal_img),
+            {"depth": depth, "focal_px": focal}, _img(depth_img), normal, _img(normal_img),
             ui=ui.PreviewText(status),
         )
 
@@ -430,6 +439,21 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                             "(-z / max z, linear scaling). The geometric warp always "
                             "uses the clamped metric depth via a strict 1/z shift.",
                 ),
+                io.Float.Input(
+                    "ipd_mm", default=63.0, min=40.0, max=90.0, step=1.0,
+                    display_name="IPD mm",
+                    tooltip="Effective eye distance in mm (default 63 mm). When the depth estimator "
+                            "reports a focal length, the strict warp scales disparity as "
+                            "f_px * (ipd_mm/1000) using this as the baseline.",
+                ),
+                io.Combo.Input(
+                    "auto_strength", options=["on", "off"], default="on",
+                    display_name="Auto Strength",
+                    tooltip="On (default): when the estimator reports a focal length, the strict warp "
+                            "uses the physical f_px * (ipd_mm/1000) scale and bypasses the strength "
+                            "slider. Off: the slider tunes the physical scale relative to the default "
+                            "0.009 preset. No focal -> manual strength either way.",
+                ),
                 io.Mask.Input(
                     "mask", optional=True,
                     tooltip="Subject mask (white = subject). When provided, the "
@@ -458,22 +482,32 @@ class ImageXR_DepthToStereo(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, depth, depth_normal=None, mask=None, strength=0.009, depth_processing="on", range_expand="off", gate_refine="on", adaptive_reach="on", depth_mapping="raw"):
+    def fingerprint_inputs(cls, image, depth, depth_normal=None, mask=None, strength=0.009, depth_processing="on", range_expand="off", gate_refine="on", adaptive_reach="on", depth_mapping="raw", ipd_mm=63.0, auto_strength="on"):
         # Connected inputs (image/depth/depth_normal/mask) are skipped by the
         # framework; only the widgets that change the render need to be
         # fingerprinted.
-        return [strength, depth_processing, range_expand, gate_refine, adaptive_reach, depth_mapping]
+        return [strength, depth_processing, range_expand, gate_refine, adaptive_reach, depth_mapping, ipd_mm, auto_strength]
 
     @classmethod
-    def execute(cls, image, depth, depth_normal=None, mask=None, strength=0.009, depth_processing="on", range_expand="off", gate_refine="on", adaptive_reach="on", depth_mapping="raw") -> io.NodeOutput:
+    def execute(cls, image, depth, depth_normal=None, mask=None, strength=0.009, depth_processing="on", range_expand="off", gate_refine="on", adaptive_reach="on", depth_mapping="raw", ipd_mm=63.0, auto_strength="on") -> io.NodeOutput:
+        depth_payload = depth
+        focal_px = None
+        if isinstance(depth_payload, dict) and "depth" in depth_payload:
+            focal_px = depth_payload.get("focal_px")
+            depth = depth_payload["depth"]
         stereo, meta = _synthesize_stereo(image, depth, mask, strength,
                                          normal=depth_normal,
+                                         focal_px=focal_px,
                                          depth_processing=(depth_processing != "off"),
                                          range_expand=(range_expand != "off"),
                                          gate_refine=(gate_refine != "off"),
                                          adaptive_reach=(adaptive_reach != "off"),
-                                         depth_mapping=depth_mapping)
+                                         depth_mapping=depth_mapping,
+                                         ipd_mm=ipd_mm,
+                                         auto_strength=(auto_strength != "off"))
         status = f"strength {strength:.3f} · conv {meta['convergence']:.2f}(auto) · far {meta['max_depth_m']:.1f}m(auto)"
+        if focal_px:
+            status += f" · f={focal_px:.0f}px"
         if meta["alpha_composite"]:
             status += " · alpha"
         mask_out = _disocclusion_mask(meta)

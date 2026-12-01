@@ -33,6 +33,8 @@
 
 - **model**：深度模型权重。节点仅列出 `models/depth/` 目录中实际存在的文件；不提供默认选项。
 - **strength**（默认 0.009）：前景弹出幅度，取值约为 0.004（弱）/ 0.006（中）/ 0.009（强），以图像较短边的比例表示。
+- **ipd_mm**（默认 63.0）：有效瞳距（毫米）。当深度估计器（Depth Pro 2 / MoGe）输出焦距时，strict warp 的严格几何位移按物理标度 `f_px * (ipd_mm / 1000)`（像素 / (1/米)）缩放视差；无焦距的后端（DA3 / PXDepth）保持原风格化标度。
+- **auto_strength**（默认 on）：在有焦距时，strict warp 按物理标度直接自动估算强度（忽略 strength 滑杆）；关闭时，strength 按物理标度相对默认 0.009 档调节。无焦距时两者都回退到手动 strength。
 - **range_expand**（默认 `off`）：控制 range-expansion + center-bias + push-back 准备环节（让主体弹出并把远处压回去）。默认关闭，直接用原始 clamp 深度参与 warp；打开时才走 center-bias 链。
 - **pixels_mp**（默认 2.0，0 表示不缩放）：深度估计阶段的工作分辨率预算，单位为百万像素。图片缩放至该预算后用于测深度，立体渲染仍使用原始尺寸。
 - **depth_processing**（默认 on）：开关 RGB-guided bilateral + edge-adaptive-blur 预处理链（默认开启，保留 raw 钳深 + 可选 normal 融合）。

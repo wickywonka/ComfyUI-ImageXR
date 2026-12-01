@@ -322,7 +322,10 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
                conv_z: float, strength: float, edgeW: torch.Tensor,
                chunk_rows: int | None = None,
                edge_map: torch.Tensor | None = None,
-               adaptive_reach: bool = False) -> tuple[torch.Tensor, torch.Tensor, dict]:
+               adaptive_reach: bool = False,
+               focal_px: float | None = None,
+               ipd_mm: float = 63.0,
+               auto_strength: bool = True) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Occlusion-aware inverse gather for both eyes, sharing the row-wise gathers.
 
     For each output column u, solve  e(t) = t + K*(z(u+t) - conv_z) = 0  over the
@@ -345,6 +348,13 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
     "right_valid", "right_depth"} — valid is True where a crossing was found,
     depth is the picked source depth (nearer = 1). Pixels with no crossing are
     the exposure band exposed behind the silhouette.
+
+    When focal_px is known (Depth Pro 2 / MoGe), the strict shift scale is the
+    physical rectilinear scale f_px * (ipd_mm/1000) (px per 1/m): with the
+    auto_strength switch on, the scale is used as-is (strength slider bypassed);
+    off, the scale is modulated by the strength knob relative to the default
+    0.009 preset. Without a focal (DA3 / PXDepth), the flat stylized scale is
+    kept.
     """
     h, w = d.shape
     device = d.device
@@ -361,7 +371,14 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
     # Absolute relative eps floor to avoid inf for zero-depth.
     eps = max(float(z.max().item()) * 1e-3, 1e-6)
     raw_a = 1.0 / (z + eps) - 1.0 / (conv_abs + eps)
-    a = 0.5 * strength * span * raw_a * edgeW.view(1, w)   # (H, W)
+    if focal_px and focal_px > 0:
+        physical = focal_px * (ipd_mm / 1000.0)           # px per (1/m)
+        if auto_strength:
+            a = physical * raw_a * edgeW.view(1, w)       # auto: pure physical scale
+        else:
+            a = physical * (strength / 0.009) * raw_a * edgeW.view(1, w)
+    else:
+        a = 0.5 * strength * span * raw_a * edgeW.view(1, w)
     a = a * (1.0 - EDGE_SUPPRESS_MAX * edge_map)
 
     u = torch.arange(w, device=device)
@@ -462,6 +479,9 @@ def synthesize_stereo(
     gate_refine: bool = False,
     adaptive_reach: bool = False,
     depth_mapping: str = "raw",
+    focal_px: float | None = None,
+    ipd_mm: float = 63.0,
+    auto_strength: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Warp one view into rectified left/right images from metric depth.
 
@@ -477,8 +497,9 @@ def synthesize_stereo(
         explicit value kept): near distances pop out harder, the mid-distance
         is protected at slope 1 while far distances recede harder, then the
         scene recedes by DEPTH_PUSH_BACK
-      - per-pixel shift = eye * 0.5 * strength * (1/z - 1/conv_z), solved
-        occlusion-aware (nearest-depth crossing wins)
+      - per-pixel shift = eye * scale * (1/z - 1/conv_z), solved
+        occlusion-aware (nearest-depth crossing wins); scale is the physical
+        f_px * (ipd_mm/1000) when a focal is available, else 0.5 * strength * span
 
     Args:
         image: (3, H, W) float in [0, 1].
@@ -512,6 +533,16 @@ def synthesize_stereo(
               - "normalized"        : -z / max(z), linear scaling by max depth
             The geometric warp always consumes the clamped raw metric depth
             via a strict 1/z shift (the mapping does not affect it).
+        focal_px: estimated focal length in input pixels (Depth Pro 2 / MoGe).
+            When provided, the strict shift is the physical f_px * (ipd_mm/1000)
+            rectilinear scale, modulated by the strength knob (default 0.009 =
+            neutral). Unspecified -> flat stylized 0.5*strength*span scale.
+        ipd_mm: effective interpupillary distance in mm (default 63 mm), used as
+            the baseline in the physical scale when focal_px is known.
+        auto_strength: when True (default) and focal_px is known, the strict
+            warp uses the physical scale directly and bypasses the strength
+            knob; when False, the scale is modulated by the strength knob.
+            Without a focal, flat stylized behavior applies either way.
 
     Returns (left, right, meta) where meta carries the convergence (the metric
     screen-plane reference in meters), max_depth_m, per-eye valid masks and the
@@ -607,7 +638,9 @@ def synthesize_stereo(
     edgeW = _edge_fade(image.shape[-1], device)
 
     left, right, masks = _warp_eyes(image, d, z, convergence, strength, edgeW,
-                                   edge_map=edge_map, adaptive_reach=adaptive_reach)
+                                   edge_map=edge_map, adaptive_reach=adaptive_reach,
+                                   focal_px=focal_px, ipd_mm=ipd_mm,
+                                   auto_strength=auto_strength)
     # Left/right consistency: where both eyes found a crossing, compare the
     # two picked source depths. Pixels where only one eye found one are the
     # silhouette-sliver exposure band and are counted as gaps, not mismatch.

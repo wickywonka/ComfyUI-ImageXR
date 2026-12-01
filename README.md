@@ -36,6 +36,8 @@ When both are connected, the mask takes priority, and the output is RGB.
 
 - **model**: depth model weights. The node only lists files that actually exist in the `models/depth/` directory; no default option is provided.
 - **strength** (default 0.009): foreground pop-out magnitude, roughly 0.004 (weak) / 0.006 (medium) / 0.009 (strong), expressed as a fraction of the shorter image dimension.
+- **ipd_mm** (default 63.0): effective interpupillary distance in mm. When the depth estimator (Depth Pro 2 / MoGe) reports a focal length, the strict warp scales disparity by the physical scale `f_px * (ipd_mm / 1000)` (px per 1/m); backends without a focal (DA3 / PXDepth) keep the flat stylized scale.
+- **auto_strength** (default on): when a focal length is available, the strict warp uses the physical scale directly (strength slider bypassed); turn it off to tune the physical scale relative to the default 0.009 preset. Without a focal, manual strength applies either way.
 - **pixels_mp** (default 2.0, 0 means no scaling): the working resolution budget (in megapixels) for the depth estimation stage. The image is scaled to this budget before depth estimation; stereo rendering still uses the original size.
 - **depth_processing** (default on): turns the RGB-guided bilateral + edge-adaptive-blur preparation chain on/off. With normalization hidden (internal), it keeps the raw clamped depth + optional normal fusion.
 - **range_expand** (default off): turns the range-expansion + center-bias + push-back preparation on/off. With normalization hidden, the warp always consumes the raw clamped depth. Turn range_expand on if you want the pop-out chain back.

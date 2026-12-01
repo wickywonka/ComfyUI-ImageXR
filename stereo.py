@@ -287,8 +287,12 @@ def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
     best = score.argmax(-1)                                   # (hb, W)
     best_t = torch.gather(root_t, 2, best.unsqueeze(-1)).squeeze(-1)
     has = score.max(-1).values > -1e8
-    best_t = torch.where(has, best_t, torch.zeros_like(best_t))
     picked_d = torch.gather(d_root, 2, best.unsqueeze(-1)).squeeze(-1)
+    # Keep the best-shifted source position even when no real crossing is
+    # found: the out-of-range gx coords reach grid_sample's border padding,
+    # filling the exposure band with the nearest edge color rather than
+    # identity content. The `has` flag is still reported so the caller
+    # knows where the disocclusion band sits.
     return u.view(1, -1).float() + best_t, has, picked_d
 
 

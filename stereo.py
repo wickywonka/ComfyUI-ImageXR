@@ -356,8 +356,11 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
     span = min(h, w)
     # Strict geometric stereo: shift ∝ (1/z - 1/conv_z), the rectilinear stereo
     # warp. z is the clamped raw metric depth, conv_z the screen-plane reference.
-    conv_abs = max(abs(conv_z), MIN_DEPTH_M)
-    raw_a = 1.0 / z.clamp(min=MIN_DEPTH_M) - 1.0 / conv_abs
+    # Callers floor z with a relative eps so 1/z is finite without a flat bump.
+    conv_abs = max(float(conv_z), 1e-6)
+    # Absolute relative eps floor to avoid inf for zero-depth.
+    eps = max(float(z.max().item()) * 1e-3, 1e-6)
+    raw_a = 1.0 / (z + eps) - 1.0 / (conv_abs + eps)
     a = 0.5 * strength * span * raw_a * edgeW.view(1, w)   # (H, W)
     a = a * (1.0 - EDGE_SUPPRESS_MAX * edge_map)
 
@@ -521,7 +524,11 @@ def synthesize_stereo(
 
     z = depth.to(device, dtype=torch.float32)
     z = torch.where(torch.isfinite(z), z, torch.full_like(z, max_depth_m))
-    z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
+    z = z.clamp(max=max_depth_m)
+    # Relative floor keeps log/sqrt/1/z finite without flattening tiny depths.
+    max_z = float(z.max().item()) if float(z.max().item()) > 0.0 else 1.0
+    eps = max(max_z * 1e-4, 1e-6)
+    z = torch.clamp(z + eps, min=eps)
 
     if depth_mapping == "log":
         # Legacy log compression (kept for backwards compatibility).
@@ -565,9 +572,9 @@ def synthesize_stereo(
     # all in "large = near" direction. Anchor x on the screen plane in the same
     # mapped units before running the pop-out range expansion.
     if depth_mapping == "log":
-        d_center = -torch.log(torch.tensor(max(convergence, MIN_DEPTH_M))).to(d.device)
+        d_center = -torch.log(torch.tensor(max(convergence, eps))).to(d.device)
     elif depth_mapping == "sqrt":
-        d_center = -torch.sqrt(torch.tensor(max(convergence, MIN_DEPTH_M))).to(d.device)
+        d_center = -torch.sqrt(torch.tensor(max(convergence, eps))).to(d.device)
     elif depth_mapping == "normalized":
         d_center = -convergence / max(float(z.max().item()), 1e-6)
     else:

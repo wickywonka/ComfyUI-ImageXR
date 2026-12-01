@@ -289,7 +289,7 @@ def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
     has = score.max(-1).values > -1e8
     best_t = torch.where(has, best_t, torch.zeros_like(best_t))
     picked_d = torch.gather(d_root, 2, best.unsqueeze(-1)).squeeze(-1)
-    return (u.view(1, -1).float() + best_t).clamp(0, w - 1), has, picked_d
+    return u.view(1, -1).float() + best_t, has, picked_d
 
 
 def _edge_suppress(d: torch.Tensor, width: int = 13) -> torch.Tensor:

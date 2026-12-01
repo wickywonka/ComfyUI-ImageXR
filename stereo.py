@@ -398,12 +398,12 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
     depth is the picked source depth (nearer = 1). Pixels with no crossing are
     the exposure band exposed behind the silhouette.
 
-    When focal_px is known (Depth Pro 2 / MoGe), the strict shift scale is the
-    physical rectilinear scale f_px * (ipd_mm/1000) (px per 1/m): with the
-    auto_strength switch on, the scale is used as-is (strength slider bypassed);
-    off, the scale is modulated by the strength knob relative to the default
-    0.009 preset. Without a focal (DA3 / PXDepth), the flat stylized scale is
-    kept.
+    When auto_strength is on (default) and focal_px is known (Depth Pro 2 /
+    MoGe), the strict shift scale is the physical rectilinear scale f_px *
+    (ipd_mm/1000) (px per 1/m): the strength slider is bypassed. With
+    auto_strength off, the flat stylized 0.5*strength*span scale is used and
+    the focal / ipd_mm are ignored. Without a focal (DA3 / PXDepth), the flat
+    stylized scale is kept.
     """
     h, w = d.shape
     device = d.device
@@ -420,12 +420,9 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
     # Absolute relative eps floor to avoid inf for zero-depth.
     eps = max(float(z.max().item()) * 1e-3, 1e-6)
     raw_a = 1.0 / (z + eps) - 1.0 / (conv_abs + eps)
-    if focal_px and focal_px > 0:
+    if auto_strength and focal_px and focal_px > 0:
         physical = focal_px * (ipd_mm / 1000.0)           # px per (1/m)
-        if auto_strength:
-            a = physical * raw_a * edgeW.view(1, w)       # auto: pure physical scale
-        else:
-            a = physical * (strength / 0.009) * raw_a * edgeW.view(1, w)
+        a = physical * raw_a * edgeW.view(1, w)           # auto: pure physical scale
     else:
         a = 0.5 * strength * span * raw_a * edgeW.view(1, w)
     a = a * (1.0 - EDGE_SUPPRESS_MAX * edge_map)
@@ -592,9 +589,10 @@ def synthesize_stereo(
         ipd_mm: effective interpupillary distance in mm (default 63 mm), used as
             the baseline in the physical scale when focal_px is known.
         auto_strength: when True (default) and focal_px is known, the strict
-            warp uses the physical scale directly and bypasses the strength
-            knob; when False, the scale is modulated by the strength knob.
-            Without a focal, flat stylized behavior applies either way.
+            warp uses the physical scale (ipd_mm baseline) directly and bypasses
+            the strength knob; when False, only the flat stylized strength is
+            used and the focal / ipd_mm are ignored. Without a focal, flat
+            stylized behavior applies either way.
 
     Returns (left, right, meta) where meta carries the convergence (the metric
     screen-plane reference in meters), max_depth_m, per-eye valid masks and the

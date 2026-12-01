@@ -14,15 +14,14 @@ A ready-made workflow (depth estimation + stereo synthesis + VR viewer, with a d
 
 ## Nodes
 
-This custom node pack provides four nodes:
+This custom node pack provides three nodes:
 
-- **ImageXR Mono To Depth**: runs depth estimation only and outputs `depth` and a colored preview. Only this step calls the depth model.
-- **ImageXR Depth To Stereo**: runs disparity synthesis only and outputs `stereo`, plus optional outputs — `disocclusion_mask` (the band behind the silhouette where neither eye could find a valid source) and `depth_preview` (the final processed depth used by the warp: hot = near, cool = far, black = invalid). Changing strength or mask re-runs only this node — it never triggers the depth model again.
-- **ImageXR Mono To Stereo**: a merged version of the two steps above, with the same outputs as the split nodes. The split nodes are recommended.
-The split path (Mono To Depth → Depth To Stereo) also forwards the normal through the new `depth_normal` DepthSocket output (ignored by other backends).
+- **ImageXR Mono To Depth**: runs depth estimation only and outputs `depth` (metric depth payload, `inf` for invalid pixels), `depth_preview` (colored hot=near / cool=far preview), `depth_normal` (per-pixel unit normal from MoGe, ignored by other backends), and `normal_preview` (RGB normal map preview, black when no normals are present). Only this step calls the depth model.
+- **ImageXR Depth To Stereo**: runs disparity synthesis only and outputs `stereo`, plus optional outputs — `disocclusion_mask` (the band behind the silhouette where neither eye could find a valid source) and `depth_preview` (the final processed depth used by the warp: hot = near, cool = far, black = invalid). Changing strength, depth_processing, range_expand, gate_refine, adaptive_reach or mask re-runs only this node — it never triggers the depth model again.
+- The split path (Mono To Depth → Depth To Stereo) also forwards the normal through the `depth_normal` DepthSocket output (ignored by other backends).
 - **MoGe normal map**: the MoGe-3 estimator also returns a per-pixel unit normal (H, W, 3) and now uses it to sharpen silhouette transitions in the warp; visible via the DepthResult normal field (ignored by other backends).
-- **range_expand toggle** (ImageXR Mono To Stereo / Depth To Stereo): turns the range-expansion + center-bias + push-back preparation (the step that pops the subject out and recedes the far field) on/off. Default on (uses the traditional pop-out chain). Turn it off to skip that stage and feed the percentile-normalized depth (plus optional normal fusion) directly to the warp.
-- **depth_processing toggle** (ImageXR Mono To Stereo / Depth To Stereo): turns the RGB-guided bilateral + edge-adaptive-blur preparation chain on/off. Default off (percentile normalization + optional normal fusion). Turn depth_processing on if you want the full preparation chain.
+- **range_expand toggle** (ImageXR Depth To Stereo): turns the range-expansion + center-bias + push-back preparation (the step that pops the subject out and recedes the far field) on/off. Default off (only depth_processing/gate/reach/strength apply by default). Turn it on if you want the pop-out chain back.
+- **depth_processing toggle** (ImageXR Depth To Stereo): turns the RGB-guided bilateral + edge-adaptive-blur preparation chain on/off. Default on (raw clamped depth + optional normal fusion). Turn it off if you want to skip this chain.
 - **ImageXR VR Viewer**: the required output node. Previews the side-by-side stereo image, saves the left/right eye images to `output/imagexr/latest/`, and provides a "Web XR" button.
 
 ## Images and subject
@@ -36,10 +35,13 @@ When both are connected, the mask takes priority, and the output is RGB.
 ## Parameters
 
 - **model**: depth model weights. The node only lists files that actually exist in the `models/depth/` directory; no default option is provided.
-- **strength** (default 0.006): foreground pop-out magnitude, roughly 0.004 (weak) / 0.006 (medium) / 0.009 (strong), expressed as a fraction of the shorter image dimension.
+- **strength** (default 0.009): foreground pop-out magnitude, roughly 0.004 (weak) / 0.006 (medium) / 0.009 (strong), expressed as a fraction of the shorter image dimension.
 - **pixels_mp** (default 2.0, 0 means no scaling): the working resolution budget (in megapixels) for the depth estimation stage. The image is scaled to this budget before depth estimation; stereo rendering still uses the original size.
-- **depth_processing** (default off): turns the RGB-guided bilateral + edge-adaptive-blur preparation chain on/off (skipped by default, keeping percentile normalization + optional normal fusion).
-- **range_expand** (default on): turns the range-expansion + center-bias + push-back preparation on/off (pops the subject out and recedes the far field). Turn it off to feed the percentile-normalized depth (+ optional normal fusion) directly to the warp.
+- **depth_processing** (default on): turns the RGB-guided bilateral + edge-adaptive-blur preparation chain on/off. With normalization hidden (internal), it keeps the raw clamped depth + optional normal fusion.
+- **range_expand** (default off): turns the range-expansion + center-bias + push-back preparation on/off. With normalization hidden, the warp always consumes the raw clamped depth. Turn range_expand on if you want the pop-out chain back.
+- **gate_refine** (default on): optional soft-boundary refinement (gate map + smoothed residual) for cleaner hair/fabric edges.
+- **adaptive_reach** (default on): optional per-block warp reach derived from propagation spread instead of the flat max+2 width.
+- **depth_mapping** (default `raw`): selects how the processed depth is mapped — `raw` (pure -z direction flip, no compression), `log` (-log z, legacy log compression), `sqrt` (-sqrt z, soft sublinear compression) or `normalized` (-z / max z, linear scaling). The geometric warp always consumes the clamped raw metric depth via a strict 1/z shift; the mapping drives the processed depth used for the occlusion scan / preview / meta. Available on Depth To Stereo.
 
 ## Depth models
 

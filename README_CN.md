@@ -14,11 +14,10 @@
 
 ## 节点
 
-本自定义节点提供四个节点：
+本自定义节点提供三个节点：
 
-- **ImageXR Mono To Depth**：仅执行深度估计，输出 `depth` 与彩色预览图。只有这一步会调用深度模型。
-- **ImageXR Depth To Stereo**：仅执行视差合成，输出 `stereo`（以及可选的 `disocclusion_mask` 输出 — 剪影背后两个眼睛都找不到有效来源的区域 — 和 `depth_preview` 输出 — warp 实际使用的最终处理后的深度预览，热色 = 近，冷色 = 远，黑色 = 无效）。修改 strength 或 mask 时仅重跑此节点，不会再触发深度模型。
-- **ImageXR Mono To Stereo**：上述两步的合并版本，输出与拆分节点一致。建议使用拆分节点。
+- **ImageXR Mono To Depth**：仅执行深度估计，输出 `depth`（H, W 度量深度 payload，inf 表示无效像素）、`depth_preview`（彩色预览图，热色 = 近）、`depth_normal`（MoGe 逐像素单位法线，其他后端忽略）和 `normal_preview`（彩色法线预览，无法线时为黑）。只有这一步会调用深度模型。
+- **ImageXR Depth To Stereo**：仅执行视差合成，输出 `stereo`（以及可选的 `disocclusion_mask` 输出 — 剪影背后两个眼睛都找不到有效来源的区域 — 和 `depth_preview` 输出 — warp 实际使用的最终处理后的深度预览，热色 = 近，冷色 = 远，黑色 = 无效）。修改 strength / depth_processing / range_expand / gate_refine / adaptive_reach / mask 时仅重跑此节点，不会再触发深度模型。
 - **MoGe 法线图**：MoGe-3 也返回逐像素单元法线（H, W, 3),现已用于拧紧扭转边界，并通过 DepthResult.normal 暴露（其他后端忽略）。
 - **ImageXR VR Viewer**：必需的输出节点。预览并排立体图，将左右眼图像保存至 `output/imagexr/latest/`，并提供「Web XR」按钮。
 
@@ -33,10 +32,13 @@
 ## 参数
 
 - **model**：深度模型权重。节点仅列出 `models/depth/` 目录中实际存在的文件；不提供默认选项。
-- **strength**（默认 0.006）：前景弹出幅度，取值约为 0.004（弱）/ 0.006（中）/ 0.009（强），以图像较短边的比例表示。
-- **range_expand**（默认 `on`）：控制 range-expansion + center-bias + push-back 准备环节（让主体弹出并把远处压回去）。关闭时跳过该环节，直接用 percentile 归一化的深度（+ 可选 normal 融合）参与 warp。
+- **strength**（默认 0.009）：前景弹出幅度，取值约为 0.004（弱）/ 0.006（中）/ 0.009（强），以图像较短边的比例表示。
+- **range_expand**（默认 `off`）：控制 range-expansion + center-bias + push-back 准备环节（让主体弹出并把远处压回去）。默认关闭，直接用原始 clamp 深度参与 warp；打开时才走 center-bias 链。
 - **pixels_mp**（默认 2.0，0 表示不缩放）：深度估计阶段的工作分辨率预算，单位为百万像素。图片缩放至该预算后用于测深度，立体渲染仍使用原始尺寸。
-- **depth_processing**（默认 off）：开关 RGB-guided bilateral + edge-adaptive-blur 预处理链（默认关闭，仅使用 percentile 归一化 + 可选 normal 融合）。
+- **depth_processing**（默认 on）：开关 RGB-guided bilateral + edge-adaptive-blur 预处理链（默认开启，保留 raw 钳深 + 可选 normal 融合）。
+- **gate_refine**（默认 on）：可选软边缘精修（门控图 + 平滑残差），用于恢复软边缘细节、提高毛发/布料边缘精度。
+- **adaptive_reach**（默认 on）：可选每块按传播分量计算 warp reach，替代固定 max+2 的宽度。
+- **depth_mapping**（默认 `raw`）：选择 processed 深度的方向映射——`raw`（纯 -z 方向翻转，无压缩）、`log`（-log z 旧对数压缩）、`sqrt`（-sqrt z 柔和次线性压缩）或 `normalized`（-z / max z 线性缩放）。几何 warp 始终按严格 1/z 规则消费 clamp 后的原始度量深度；映射决定 occlusion scan / preview / meta 使用的 processed 深度。可用于 Depth To Stereo。
 
 ## 深度模型
 

@@ -50,7 +50,7 @@
       },
       "strength": {
         "name": "强度",
-        "tooltip": "最大视差，以图像较短边的比例表示。0.004 弱 / 0.006 中 / 0.009 强。"
+        "tooltip": "最大视差，以图像较短边的比例表示。0.004 弱 / 0.006 中 / 0.009 强（默认 0.009）。"
       },
       "mask": {
         "name": "掩码",
@@ -62,11 +62,23 @@
       },
       "depth_processing": {
         "name": "深度处理",
-        "tooltip": "开关 bilateral + 边缘自适应平滑的预处理链；关闭时只保留 percentile 归一化与 normal 融合。"
+        "tooltip": "开关 bilateral + 边缘自适应平滑的预处理链。默认 on（percentile + normal 融合）。"
       },
       "range_expand": {
         "name": "范围扩展",
-        "tooltip": "开关 range-expansion + center-bias + push-back 准备环节（让主体弹出、远处回收）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。"
+        "tooltip": "开关 range-expansion + center-bias + push-back 准备环节。默认 off；打开时让主体弹出并把远处压回去。"
+      },
+      "gate_refine": {
+        "name": "门控精修",
+        "tooltip": "可选软边缘精修（门控图 + 平滑残差）。默认 on；开启后毛发/布料边缘更干净。"
+      },
+      "adaptive_reach": {
+        "name": "自适应 reach",
+        "tooltip": "可选每块按传播分量计算 warp reach，替代固定 max+2 宽度。默认 on。"
+      },
+      "depth_mapping": {
+        "name": "深度映射",
+        "tooltip": "选择 processed 深度的方向映射：raw（默认，纯 -z）、log（旧 -log z 压缩）、sqrt（柔和次线性压缩）或 normalized（-z/max z 线性缩放）。几何 warp 始终按严格 1/z 规则使用 clamp 后的原始度量深度。"
       }
     },
     "outputs": {
@@ -85,58 +97,13 @@
     },
     "mainNodeSpecific": {}
   },
-  "ImageXR_MonoToStereo": {
-    "display_name": "ImageXR 单目转立体",
-    "description": "从单张图片估计度量深度并合成校正后的左右眼立体图（输出为左右并排图像）。stereo 输出连接 ImageXR VR Viewer（必需的输出节点）预览并进入头显 WebXR。传入 RGBA 图像保留透明度（透视模式下主体悬浮）；或传入主体掩码保留背景、让人物更立体。想要更便宜的迭代，请使用 ImageXR Mono To Depth + ImageXR Depth To Stereo。",
-    "inputs": {
-      "image": {
-        "name": "图像",
-        "tooltip": "源图像；批量时取第一张。RGBA 图像保留透明度；否则请传入主体 mask。"
-      },
-      "model": {
-        "name": "模型",
-        "tooltip": "models/depth 目录下的深度模型权重文件（Depth Pro 2 / MoGe / DA3 / PXDepth）。仅列出实际存在的文件；把新 .pt 文件放入该目录并重启 ComfyUI。"
-      },
-      "strength": {
-        "name": "强度",
-        "tooltip": "最大视差，以图像较短边的比例表示。0.004 弱 / 0.006 中 / 0.009 强。"
-      },
-      "pixels_mp": {
-        "name": "像素预算",
-        "tooltip": "深度估计阶段的工作分辨率预算，单位百万像素（如 1.5 = 1.5 MP）。图像缩放至该预算后用于测深度，立体渲染仍使用原始尺寸。0 = 不缩放（原生分辨率）。"
-      },
-      "mask": {
-        "name": "掩码",
-        "tooltip": "主体区域掩码（白色 = 主体）。提供后收敛平面估计只在主体区域内进行，让人物更立体；输出保持 RGB，背景保留。需要透明背景时直接传入 RGBA 图像。"
-      },
-      "depth_processing": {
-        "name": "深度处理",
-        "tooltip": "开关 bilateral + 边缘自适应平滑的预处理链；关闭时只保留 percentile 归一化与 normal 融合。"
-      },
-      "range_expand": {
-        "name": "范围扩展",
-        "tooltip": "开关 range-expansion + center-bias + push-back 准备环节（让主体弹出、远处回收）。默认 on；关闭时直接使用 percentile 归一化的深度参与 warp。"
-      }
-    },
-    "outputs": {
-      "0": {
-        "name": "立体图",
-        "tooltip": "左右并排的立体图。连接 ImageXR VR Viewer。"
-      },
-      "1": {
-        "name": "深度预览",
-        "tooltip": "可选的彩色深度预览：热色 = 近，冷色 = 远，黑色 = 无效。"
-      }
-    },
-    "mainNodeSpecific": {}
-  },
   "ImageXR_VR_Viewer": {
     "display_name": "ImageXR VR 查看器",
     "description": "ImageXR 的必需输出节点。预览左右眼立体图，保存至 output/imagexr/latest，并提供打开该配对图的头显浏览器「Web XR」按钮。",
     "inputs": {
       "stereo": {
         "name": "立体图",
-        "tooltip": "来自 ImageXR Mono To Stereo 的左右并排立体图像。"
+        "tooltip": "来自 ImageXR Depth To Stereo 的左右并排立体图像。"
       }
     },
     "mainNodeSpecific": {}

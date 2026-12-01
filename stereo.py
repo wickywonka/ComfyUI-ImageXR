@@ -77,7 +77,7 @@ def _safe_quantile(t: torch.Tensor, q) -> torch.Tensor:
     return torch.quantile(flat, q)
 
 
-def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
+def _percentile_depth(z: torch.Tensor, fg: torch.Tensor | None = None) -> torch.Tensor:
     """Normalize metric depth to [0,1], 1=near 0=far, robust to sky.
 
     1%-98% percentile stretch over the whole image: flat scenes collapse to
@@ -85,9 +85,19 @@ def _percentile_depth(z: torch.Tensor) -> torch.Tensor:
     continuous across the silhouette (no mask boundary), so it never creates a
     jagged contour or an amplified disocclusion halo. Subject relief is added
     separately as a feathered high-pass (relief_from_depth), not by re-banding.
+
+    When `fg` marks >=100 foreground pixels, the stretch band [1%, 98%] is taken
+    from the foreground region only, keeping the foreground's subject contrast
+    while background keeps its raw gradient (clip still applies).
     """
     src = -torch.log(z)
     q = torch.tensor([0.01, 0.98], device=z.device)
+    if fg is not None:
+        fg_mask = fg.bool()
+        if int(fg_mask.sum().item()) >= 100:
+            lo_fg, hi_fg = _safe_quantile(src[fg_mask], q)
+            if hi_fg - lo_fg >= 1e-4:
+                return ((src - lo_fg) / (hi_fg - lo_fg)).clamp_(0.0, 1.0)
     lo, hi = _safe_quantile(src, q)
     if hi - lo < 1e-4:
         return torch.full_like(z, 0.5)
@@ -126,7 +136,7 @@ def auto_convergence(depth: torch.Tensor, max_depth_m: float, fg: torch.Tensor |
     pipeline computes convergence on the final, post-enhancement depth."""
     z = torch.where(torch.isfinite(depth), depth, torch.full_like(depth, max_depth_m))
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
-    d = _percentile_depth(z)
+    d = _percentile_depth(z, fg)
     return _subject_median(d, fg)
 
 
@@ -308,15 +318,24 @@ def _edge_suppress(d: torch.Tensor, width: int = 13) -> torch.Tensor:
     return _gaussian_blur(w, sigma=4.0, kernel_size=width)
 
 
-def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
-               conv: float, edgeW: torch.Tensor, chunk_rows: int | None = None,
-               edge_map: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, dict]:
+def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
+               conv_z: float, strength: float, edgeW: torch.Tensor,
+               chunk_rows: int | None = None,
+               edge_map: torch.Tensor | None = None,
+               adaptive_reach: bool = False) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Occlusion-aware inverse gather for both eyes, sharing the row-wise gathers.
 
-    For each output column u, solve  e(t) = t + K*(d(u+t) - conv) = 0  over the
+    For each output column u, solve  e(t) = t + K*(z(u+t) - conv_z) = 0  over the
     disparity span and keep the crossing with the NEAREST (largest) depth — that
     is what occlusion means. Ported from the reference app's offset-search +
     Newton refine, done in one vectorised scan (still image, no temporal).
+
+    The shift is the strict geometric rectilinear warp ∝ (1/z - 1/conv_z):
+    the clamped metric depth z and the metric screen-plane reference conv_z give
+    the signed displacement. The mapped depth d is used for the
+    occlusion scan/preview/meta ordering. Fraction is taken of the shorter
+    dimension so landscape images do not get disproportionately larger
+    physical shifts.
 
     edge_map (a 0..1 ramp, high along hard depth boundaries) is only an
     auxiliary stabiliser: it shrinks the shift near silhouettes so the crossing
@@ -334,10 +353,12 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     if edge_map is None:
         edge_map = _edge_suppress(d)
     # Signed left-eye offset (eye_sign=-1); the right eye is its exact negation.
-    # Fraction is taken of the shorter dimension so landscape images do not
-    # get disproportionately larger physical shifts.
     span = min(h, w)
-    a = 0.5 * strength * span * (d - conv) * edgeW.view(1, w)   # (H, W)
+    # Strict geometric stereo: shift ∝ (1/z - 1/conv_z), the rectilinear stereo
+    # warp. z is the clamped raw metric depth, conv_z the screen-plane reference.
+    conv_abs = max(abs(conv_z), MIN_DEPTH_M)
+    raw_a = 1.0 / z.clamp(min=MIN_DEPTH_M) - 1.0 / conv_abs
+    a = 0.5 * strength * span * raw_a * edgeW.view(1, w)   # (H, W)
     a = a * (1.0 - EDGE_SUPPRESS_MAX * edge_map)
 
     u = torch.arange(w, device=device)
@@ -359,17 +380,31 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
         # so the block's own max offset covers every crossing. Same result as a
         # global reach (up to ~1e-6 float rounding), without paying the worst
         # row's width everywhere.
-        reach = int(a[r0:r1].abs().max().item()) + 2
+        if adaptive_reach:
+            # Follow the block's propagation spread: the worst offsets plus the
+            # local residual spread give a coverage-safe reach that varies per
+            # block instead of a blind max+2.
+            chunk_a = a[r0:r1]
+            reach = int(chunk_a.abs().max().item() + chunk_a.std().item() + 2)
+        else:
+            reach = int(a[r0:r1].abs().max().item()) + 2
         T = 2 * reach + 1
-        ti = torch.arange(-reach, reach + 1, device=device)   # long (indexing)
-        t = ti.float()                                        # float (e math)
-        xs = (u.view(-1, 1) + ti.view(1, -1)).clamp(0, w - 1)  # (W, T)
-        gi = rows[r0:r1].view(hb, 1, 1) * w + xs.view(1, w, T)  # (hb, W, T)
-        off_src = a_flat[gi]                                  # (hb, W, T)
-        d_src = d_flat[gi]                                    # (hb, W, T)
+        # The monolithic (hb, W, T) gathers below scale with hb*w*T, so sub-
+        # chunk large blocks to keep the per-block transient peak bounded.
+        # Each row is still visited exactly once, so results are unchanged.
+        eff_rows = max(1, min(hb, (1 << 22) // max(w * T, 1)))
+        for s0 in range(r0, r1, eff_rows):
+            s1 = min(s0 + eff_rows, r1)
+            shb = s1 - s0
+            ti = torch.arange(-reach, reach + 1, device=device)   # long (indexing)
+            t = ti.float()                                        # float (e math)
+            xs = (u.view(-1, 1) + ti.view(1, -1)).clamp(0, w - 1)  # (W, T)
+            gi = rows[s0:s1].view(shb, 1, 1) * w + xs.view(1, w, T)  # (shb, W, T)
+            off_src = a_flat[gi]                                  # (shb, W, T)
+            d_src = d_flat[gi]                                    # (shb, W, T)
 
-        x_final_l[r0:r1], valid_l[r0:r1], depth_l[r0:r1] = _scan_eye(off_src, d_src, t, reach, w, u)
-        x_final_r[r0:r1], valid_r[r0:r1], depth_r[r0:r1] = _scan_eye(-off_src, d_src, t, reach, w, u)
+            x_final_l[s0:s1], valid_l[s0:s1], depth_l[s0:s1] = _scan_eye(off_src, d_src, t, reach, w, u)
+            x_final_r[s0:s1], valid_r[s0:s1], depth_r[s0:s1] = _scan_eye(-off_src, d_src, t, reach, w, u)
 
     gy = (torch.arange(h, device=device, dtype=torch.float32).view(-1, 1).expand(h, w)
           * 2.0 / max(h - 1, 1)) - 1.0
@@ -384,6 +419,18 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, strength: float,
     masks = {"left_valid": valid_l, "left_depth": depth_l,
              "right_valid": valid_r, "right_depth": depth_r}
     return outs[0], outs[1], masks
+
+
+def _gate_residual(d: torch.Tensor, edge_map: torch.Tensor) -> torch.Tensor:
+    """Blend the hard-edged warp depth with a smoothed repair for soft regions.
+
+    Strong edges (edge_map ~ 1) keep the original depth; soft/smooth regions
+    (edge_map ~ 0) borrow the gaussian-smoothed depth so soft boundaries pick up
+    a small residual rather than staying noisy. Convex mix, same shape/dtype.
+    """
+    gate = edge_map.clamp(0.0, 1.0)
+    smooth = _gaussian_blur(d, sigma=2.0, kernel_size=5)
+    return gate * d + (1.0 - gate) * smooth
 
 
 def _compress_far_disparity(d: torch.Tensor, convergence: float) -> torch.Tensor:
@@ -409,12 +456,16 @@ def synthesize_stereo(
     normal: torch.Tensor | None = None,
     depth_processing: bool = True,
     range_expand: bool = True,
+    gate_refine: bool = False,
+    adaptive_reach: bool = False,
+    depth_mapping: str = "raw",
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Warp one view into rectified left/right images from metric depth.
 
-    Normalized-disparity model:
-      - depth -> robust global percentile [0,1] (1=near, 0=far), continuous
-        across the silhouette; subject relief added as a feathered high-pass
+    Geometric-disparity model:
+      - clamped metric depth (inf/NaN clamped to max_depth_m) mapped with the
+        chosen depth_mapping (raw/log/sqrt/normalized) for the processed depth;
+        subject relief added as a feathered high-pass
       - asymmetric RGB-guided bilateral refine (background-only smoothing; with
         an explicit foreground mask, foreground borrows only from foreground)
       - edge-adaptive Gaussian (interior full smooth, silhouettes keep their
@@ -423,7 +474,7 @@ def synthesize_stereo(
         explicit value kept): near distances pop out harder, the mid-distance
         is protected at slope 1 while far distances recede harder, then the
         scene recedes by DEPTH_PUSH_BACK
-      - per-pixel shift = eye * 0.5 * strength * (d - convergence), solved
+      - per-pixel shift = eye * 0.5 * strength * (1/z - 1/conv_z), solved
         occlusion-aware (nearest-depth crossing wins)
 
     Args:
@@ -431,9 +482,9 @@ def synthesize_stereo(
         depth: (H, W) metric depth, meters. inf/NaN (sky) clamped to max_depth_m.
         strength: max total disparity as a fraction of the shorter image
             dimension. 0.004 weak / 0.006 mid / 0.009 strong (reference presets).
-        convergence: depth (0=far, 1=near) that sits exactly on the screen
+        convergence: metric depth (meters) that sits exactly on the screen
             plane; nearer pops out, farther recedes. None = auto (median of the
-            final normalized depth over the foreground region).
+            clamped metric depth over the foreground region).
         max_depth_m: clamp for sky/void depth. None = auto (99th percentile of
             finite depth, clamped to 5-500m).
         fg: optional foreground mask (H, W), bool/float; the subject region
@@ -442,13 +493,26 @@ def synthesize_stereo(
         normal: (H, W, 3) unit normal from MoGe (optional, ignored by other backends) — when provided,
             its direction discontinuity is fused into the warp edge suppression to sharpen silhouette transitions.
         depth_processing: when False, skips the RGB-guided bilateral /
-            edge-adaptive-blur preparation chain (percentile normalization and
-            normal fusion still apply). The normal fusion at the warp stage always applies.
+            edge-adaptive-blur preparation chain (relief/normal fusion still
+            applies). The normal fusion at the warp stage always applies.
         range_expand: when False, skips the range-expansion + center-bias / push-back preparation
-            (the warp uses the percentile-normalized depth directly).
+            (the warp gets the mapped processed depth directly).
+        gate_refine: when True, blends a gate-residual repair for soft boundary
+            regions after the preparation chain (optional, default off).
+        adaptive_reach: when True, derives the per-block warp reach from the
+            block's propagation spread instead of the flat max+2 (optional).
+        depth_mapping: selects the raw direction mapping used for the processed
+            depth that feeds the occlusion scan / preview / meta:
+              - "raw"     (default): -z, pure direction flip
+              - "log"               : -log(z), legacy log compression
+              - "sqrt"              : -sqrt(z), soft sublinear compression
+              - "normalized"        : -z / max(z), linear scaling by max depth
+            The geometric warp always consumes the clamped raw metric depth
+            via a strict 1/z shift (the mapping does not affect it).
 
-    Returns (left, right, meta) where meta carries the convergence,
-    max_depth_m, per-eye valid masks and the left/right consistency stats.
+    Returns (left, right, meta) where meta carries the convergence (the metric
+    screen-plane reference in meters), max_depth_m, per-eye valid masks and the
+    left/right consistency stats.
     """
     if max_depth_m is None:
         max_depth_m = auto_max_depth_m(depth)
@@ -459,7 +523,16 @@ def synthesize_stereo(
     z = torch.where(torch.isfinite(z), z, torch.full_like(z, max_depth_m))
     z = z.clamp(min=MIN_DEPTH_M, max=max_depth_m)
 
-    d = _percentile_depth(z)
+    if depth_mapping == "log":
+        # Legacy log compression (kept for backwards compatibility).
+        d = -torch.log(z)
+    elif depth_mapping == "sqrt":
+        d = -torch.sqrt(z)
+    elif depth_mapping == "normalized":
+        d = -z / max(float(z.max().item()), 1e-6)
+    else:
+        # Raw direction flip without any compression (default).
+        d = -z
     if fg is not None:
         depth_relief = relief_from_depth(z, fg)
         if depth_relief is not None:
@@ -477,34 +550,50 @@ def synthesize_stereo(
         edge_map = _edge_suppress(d)
     edge_map = apply_normal_edge(edge_map, normal)
 
-    # Screen plane comes from the depth actually used for the warp (post
-    # enhancement and smoothing), not from the raw percentile depth. The
-    # range is then expanded around the screen plane: the mid-distance (the
-    # band around the plane) is protected, while far distances recede harder.
+    # Screen plane = metric screen-plane reference (median clamped metric depth
+    # over the foreground region, else the full image): the warp's geometric
+    # zero-plane and the meta convergence value.
     if convergence is None:
-        convergence = _subject_median(d, fg)
+        if fg is not None:
+            fg_mask = fg.bool()
+            subj_vals = z[fg_mask] if int(fg_mask.sum().item()) >= 100 else z
+        else:
+            subj_vals = z
+        convergence = float(_safe_quantile(subj_vals, 0.5))
+
+    # d is mapped (raw: -z, log: -log z, sqrt: -sqrt z, normalized: -z/max z),
+    # all in "large = near" direction. Anchor x on the screen plane in the same
+    # mapped units before running the pop-out range expansion.
+    if depth_mapping == "log":
+        d_center = -torch.log(torch.tensor(max(convergence, MIN_DEPTH_M))).to(d.device)
+    elif depth_mapping == "sqrt":
+        d_center = -torch.sqrt(torch.tensor(max(convergence, MIN_DEPTH_M))).to(d.device)
+    elif depth_mapping == "normalized":
+        d_center = -convergence / max(float(z.max().item()), 1e-6)
+    else:
+        d_center = -convergence
+
     if range_expand:
-        x = d - convergence                            # positive = near side
+        x = d - d_center                               # positive = near side
         near = torch.clamp(x, min=0.0)                 # pop-out side
         mid = torch.clamp(x, max=0.0)                  # protected mid-distance (slope 1)
         far_over = torch.clamp(-x - DEPTH_EXPAND_BAND, min=0.0)
         t = (far_over / DEPTH_EXPAND_BLEND).clamp(0.0, 1.0)
         far_extra = far_over * (DEPTH_EXPAND_FAR - 1.0) * t
-        meta_final_depth = convergence + near * DEPTH_EXPAND_NEAR + mid - far_extra
+        meta_final_depth = d_center + near * DEPTH_EXPAND_NEAR + mid - far_extra
         # Re-center the expanded range so the subject sits on the screen plane:
         # range expansion can push global stats far below the plane (e.g. heavy
         # far background), which would bias every warp shift in one direction.
-        subj_mask = fg.bool() if fg is not None else (d > 0.5)
-        if subj_mask.sum().item() >= 100:
-            _center_bias = float(meta_final_depth[subj_mask].mean()) - convergence
-        else:
-            _center_bias = float(meta_final_depth.mean()) - convergence
+        subj_mask = fg.bool() if fg is not None else torch.ones_like(d, dtype=torch.bool)
+        _center_bias = float(meta_final_depth[subj_mask].mean()) - d_center
         meta_final_depth = meta_final_depth - _center_bias
         d = meta_final_depth - DEPTH_PUSH_BACK
-    d = _compress_far_disparity(d, convergence)
+    if gate_refine:
+        d = _gate_residual(d, edge_map)
     edgeW = _edge_fade(image.shape[-1], device)
 
-    left, right, masks = _warp_eyes(image, d, strength, convergence, edgeW, edge_map=edge_map)
+    left, right, masks = _warp_eyes(image, d, z, convergence, strength, edgeW,
+                                   edge_map=edge_map, adaptive_reach=adaptive_reach)
     # Left/right consistency: where both eyes found a crossing, compare the
     # two picked source depths. Pixels where only one eye found one are the
     # silhouette-sliver exposure band and are counted as gaps, not mismatch.

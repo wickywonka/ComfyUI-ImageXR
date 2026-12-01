@@ -90,6 +90,11 @@ def relief_from_normal(normal: torch.Tensor | None, mask: torch.Tensor | None = 
     if normal is None:
         return None
     n = torch.nan_to_num(normal)
+    # Unit-length normals are expected; after nan_to_num + interpolation some
+    # pixels carry mixed magnitudes. Re-normalize the full direction so the
+    # Poisson integral receives real unit vectors on every valid pixel.
+    norm = n.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+    n = n / norm
     nz_raw = n[..., 2]
     nz_abs = nz_raw.abs().clamp(min=nz_min)
     nz = torch.where(nz_raw >= 0, nz_abs, -nz_abs)

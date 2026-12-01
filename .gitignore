@@ -5,7 +5,9 @@ __pycache__/
 .eggs/
 build/
 dist/
-
+images/
+docs/
+verification/
 # Runtime output (node writes here; never commit)
 output/
 imagexr/

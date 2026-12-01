@@ -597,6 +597,13 @@ def synthesize_stereo(
         d = meta_final_depth - DEPTH_PUSH_BACK
     if gate_refine:
         d = _gate_residual(d, edge_map)
+    # Keep processed depth anchored to the same screen plane as the strict
+    # shift when range-expansion is off (alignment of scan/shift anchor).
+    if not range_expand:
+        subj_mask = fg.bool() if fg is not None else torch.ones_like(d, dtype=torch.bool)
+        residual = float(d[subj_mask].mean()) - float(d_center)
+        if abs(residual) > 0.0:
+            d = d - residual
     edgeW = _edge_fade(image.shape[-1], device)
 
     left, right, masks = _warp_eyes(image, d, z, convergence, strength, edgeW,

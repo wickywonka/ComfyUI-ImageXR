@@ -288,11 +288,10 @@ def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
     best_t = torch.gather(root_t, 2, best.unsqueeze(-1)).squeeze(-1)
     has = score.max(-1).values > -1e8
     picked_d = torch.gather(d_root, 2, best.unsqueeze(-1)).squeeze(-1)
-    # Keep the best-shifted source position even when no real crossing is
-    # found: the out-of-range gx coords reach grid_sample's border padding,
-    # filling the exposure band with the nearest edge color rather than
-    # identity content. The `has` flag is still reported so the caller
-    # knows where the disocclusion band sits.
+    # When no crossing is found (has=False), the scan has no valid shift, so
+    # keep best_t = 0 to show the original image itself. Keeping the raw argmax
+    # estimate would produce out-of-range gx that grid_sample's border padding
+    # tries to fill with edge color — destroying the original hard boundary.
     return u.view(1, -1).float() + best_t, has, picked_d
 
 
@@ -321,54 +320,6 @@ def _edge_suppress(d: torch.Tensor, width: int = 13) -> torch.Tensor:
     w = _smoothstep(g / max(p90, 1e-6), 0.35, 0.85)
     return _gaussian_blur(w, sigma=4.0, kernel_size=width)
 
-
-
-def _fill_exposure_band(x_final: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-    """Fill exposure-band columns (no crossing) with the nearest valid
-    shifted source position, instead of the identity fill.
-
-    Only rows that actually have holed columns are touched. For each such
-    row, missing columns are interpolated from the nearest valid shifted
-    source positions, holding the edge values at either side.
-
-    Args:
-        x_final: (H, W) float, the per-output-column source-x index.
-        valid: (H, W) bool, True where a crossing was found.
-
-    Returns:
-        (H, W) float, with exposure-band columns filled from valid neighbors.
-    """
-    out = x_final.clone()
-    device = x_final.device
-    w = x_final.shape[-1]
-
-    for r in torch.nonzero((~valid).any(dim=1)).flatten().tolist():
-        row_valid = valid[r]
-        idx = torch.nonzero(row_valid).flatten()
-        if idx.numel() == 0:
-            continue
-        if idx.numel() == 1:
-            out[r, ~row_valid] = x_final[r, idx[0]]
-            continue
-        # Unique valid targets: (idx_col, value). Gather interpolation via F.interpolate.
-        valid_vals = x_final[r, idx]
-        # Fill leading columns (left of first valid) with the first valid value.
-        head_cols = idx[0].item()
-        if head_cols > 0:
-            out[r, :int(head_cols)] = valid_vals[0]
-        # Fill trailing columns (right of last valid) with the last valid value.
-        tail_cols = idx[-1].item()
-        if tail_cols < w - 1:
-            out[r, int(tail_cols) + 1:] = valid_vals[-1]
-        # Fill interior holes by linear interpolation between nearest valid targets.
-        tail_mask = valid[r, int(head_cols):int(tail_cols) + 1]
-        interior = torch.nonzero(~tail_mask).flatten() + head_cols
-        for c in interior.tolist():
-            # nearest left and right valid neighbors
-            left_idx = idx[idx < c].max()
-            right_idx = idx[idx > c].min()
-            out[r, c] = x_final[r, left_idx] * (right_idx - c) / (right_idx - left_idx) +                         x_final[r, right_idx] * (c - left_idx) / (right_idx - left_idx)
-    return out
 
 
 def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
@@ -478,9 +429,6 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
 
     gy = (torch.arange(h, device=device, dtype=torch.float32).view(-1, 1).expand(h, w)
           * 2.0 / max(h - 1, 1)) - 1.0
-
-    x_final_l = _fill_exposure_band(x_final_l, valid_l)
-    x_final_r = _fill_exposure_band(x_final_r, valid_r)
 
     outs = []
     for x_final in (x_final_l, x_final_r):

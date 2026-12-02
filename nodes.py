@@ -87,6 +87,18 @@ def _depth_preview(depth: torch.Tensor) -> torch.Tensor:
     return rgb.permute(2, 0, 1).contiguous()
 
 
+def _disparity_preview(disp: torch.Tensor) -> torch.Tensor:
+    """Jet preview (3, H, W) in [0, 1] of a per-eye rectilinear displacement map.
+
+    Hot = large applied warp displacement (strong pop-out); cool = flat.
+    """
+    d = disp.float()
+    max_d = max(float(d.max()), 1e-6)
+    t = d / max_d
+    rgb = _jet(t)                                   # hot = large displacement
+    return rgb.permute(2, 0, 1).contiguous()
+
+
 def _processed_depth_preview(depth: torch.Tensor, invalid: torch.Tensor) -> torch.Tensor:
     """Color preview of the final processed depth (what the warp actually uses).
 
@@ -198,18 +210,11 @@ def _status_extra(meta):
     return note
 
 
-def _disocclusion_mask(meta):
-    """(1, H, W) float mask: 1.0 = exposed region behind the silhouette."""
-    hole = meta.get("disocclusion")
-    if hole is None:
-        return None
-    return hole.float().unsqueeze(0)
-
-
 def _synthesize_stereo(image, depth, mask, strength, normal=None,
                      focal_px=None, depth_processing=True, range_expand=True,
                      gate_refine=False, adaptive_reach=False,
-                     depth_mapping="raw", ipd_mm=63.0, auto_strength=True):
+                     depth_mapping="raw", ipd_mm=63.0, auto_strength=True,
+                     view_mode="flat", fill_gaps=True):
     """Synthesize the side-by-side stereo pair from a metric depth map.
 
     image: (B, H, W, C) tensor (RGBA sources keep their alpha).
@@ -217,6 +222,11 @@ def _synthesize_stereo(image, depth, mask, strength, normal=None,
     focal_px: optional focal length in pixels from the depth estimator; when
         provided the strict warp uses the physical f_px * (ipd_mm/1000) scale
         instead of the flat stylized scale.
+    view_mode: "flat" (default, level) keeps the strict rectilinear warp unchanged;
+        angle levels ("-30"/"-20"/"-10"/"10"/"20"/"30") add a light degree-scaled depth-dependent
+        vertical parallax offset.
+    fill_gaps: when False (edit-model mode), the reflected-strip gap fill is skipped
+        and the masks describe exactly which pixels the edit model must inpaint.
     Returns (stereo (C, H, 2W) CPU tensor, meta dict with convergence/max_depth_m,
     the per-eye valid/disocclusion masks, consistency stats and the alpha_composite
     flag).
@@ -263,6 +273,8 @@ def _synthesize_stereo(image, depth, mask, strength, normal=None,
             focal_px=focal_px,
             ipd_mm=ipd_mm,
             auto_strength=auto_strength,
+            view_mode=view_mode,
+            fill_gaps=fill_gaps,
         )
         left, right = left.cpu(), right.cpu()
     else:
@@ -277,6 +289,8 @@ def _synthesize_stereo(image, depth, mask, strength, normal=None,
             focal_px=focal_px,
             ipd_mm=ipd_mm,
             auto_strength=auto_strength,
+            view_mode=view_mode,
+            fill_gaps=fill_gaps,
         )
     if alpha_composite:
         alpha = fg_src.unsqueeze(0)  # (1, H, W)
@@ -461,6 +475,25 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                             "the output stays RGB with the background kept. For transparency, pass an "
                             "RGBA image directly.",
                 ),
+                io.Combo.Input(
+                    "view_mode",
+                    options=["-30", "-20", "-10", "flat", "10", "20", "30"],
+                    default="flat",
+                    display_name="View Mode",
+                    tooltip="Optional 7-level view preset (center is default flat/level view). "
+                            "Negative levels (-30/-20/-10) = camera looking down, adding a light "
+                            "depth-dependent downward vertical offset; positive levels (10/20/30) = "
+                            "camera tilted up, adding the upward counterpart. flat keeps the strict "
+                            "rectilinear warp unchanged.",
+                ),
+                io.Combo.Input(
+                    "fill_mode", options=["auto", "edit"], default="auto",
+                    display_name="Fill Mode",
+                    tooltip="When auto (default), the warp algorithm fills exposed gap pixels with "
+                            "reflected strips. When edit, the algorithm skips the fill and the "
+                            "disocclusion masks (merged/left/right) mark exactly which pixels the "
+                            "edit model should inpaint.",
+                ),
             ],
             outputs=[
                 io.Image.Output(
@@ -469,8 +502,21 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                 ),
                 io.Mask.Output(
                     "disocclusion_mask",
-                    tooltip="Exposed band behind the silhouette: 1.0 = no valid source found "
-                            "(nothing to sample; e.g. for background fill).",
+                    tooltip="Exposed band behind the silhouette, matching the stereo output layout (2W wide): "
+                            "1.0 = that eye found no valid source in this pixel column "
+                            "(left half = left eye, right half = right eye; e.g. for background fill).",
+                ),
+                io.Mask.Output(
+                    "left_mask",
+                    tooltip="Per-eye disocclusion: 1.0 = the left eye found no valid source in this "
+                            "pixel (exposed band / gap to fill); 0.0 = the left eye has a valid "
+                            "crossing.",
+                ),
+                io.Mask.Output(
+                    "right_mask",
+                    tooltip="Per-eye disocclusion: 1.0 = the right eye found no valid source in this "
+                            "pixel (exposed band / gap to fill); 0.0 = the right eye has a valid "
+                            "crossing.",
                 ),
                 io.Image.Output(
                     "depth_preview",
@@ -478,18 +524,28 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                     tooltip="Color preview of the final processed depth (post processing and smoothing, what the warp actually uses): "
                             "hot = near, cool = far, black = invalid.",
                 ),
+                io.Image.Output(
+                    "left_disparity",
+                    display_name="Left Disparity",
+                    tooltip="Per-eye rectilinear warp displacement on the left eye (hot = large shift/strong pop-out, cool = flat).",
+                ),
+                io.Image.Output(
+                    "right_disparity",
+                    display_name="Right Disparity",
+                    tooltip="Per-eye rectilinear warp displacement on the right eye (hot = large shift/strong pop-out, cool = flat).",
+                ),
             ],
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, depth, depth_normal=None, mask=None, strength=0.009, depth_processing="on", range_expand="off", gate_refine="on", adaptive_reach="on", depth_mapping="raw", ipd_mm=63.0, auto_strength="on"):
+    def fingerprint_inputs(cls, image, depth, depth_normal=None, mask=None, strength=0.009, depth_processing="on", range_expand="off", gate_refine="on", adaptive_reach="on", depth_mapping="raw", ipd_mm=63.0, auto_strength="on", view_mode="flat", fill_mode="auto"):
         # Connected inputs (image/depth/depth_normal/mask) are skipped by the
         # framework; only the widgets that change the render need to be
         # fingerprinted.
-        return [strength, depth_processing, range_expand, gate_refine, adaptive_reach, depth_mapping, ipd_mm, auto_strength]
+        return [strength, depth_processing, range_expand, gate_refine, adaptive_reach, depth_mapping, ipd_mm, auto_strength, view_mode, fill_mode]
 
     @classmethod
-    def execute(cls, image, depth, depth_normal=None, mask=None, strength=0.009, depth_processing="on", range_expand="off", gate_refine="on", adaptive_reach="on", depth_mapping="raw", ipd_mm=63.0, auto_strength="on") -> io.NodeOutput:
+    def execute(cls, image, depth, depth_normal=None, mask=None, strength=0.009, depth_processing="on", range_expand="off", gate_refine="on", adaptive_reach="on", depth_mapping="raw", ipd_mm=63.0, auto_strength="on", view_mode="flat", fill_mode="auto") -> io.NodeOutput:
         depth_payload = depth
         focal_px = None
         if isinstance(depth_payload, dict) and "depth" in depth_payload:
@@ -504,17 +560,31 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                                          adaptive_reach=(adaptive_reach != "off"),
                                          depth_mapping=depth_mapping,
                                          ipd_mm=ipd_mm,
-                                         auto_strength=(auto_strength != "off"))
+                                         auto_strength=(auto_strength != "off"),
+                                         view_mode=view_mode,
+                                         fill_gaps=(fill_mode != "edit"))
         status = f"strength {strength:.3f} · conv {meta['convergence']:.2f}(auto) · far {meta['max_depth_m']:.1f}m(auto)"
         if focal_px:
             status += f" · f={focal_px:.0f}px"
+        if view_mode != "flat":
+            status += f" · {view_mode}°"
+        if fill_mode == "edit":
+            status += " · edit"
         if meta["alpha_composite"]:
             status += " · alpha"
-        mask_out = _disocclusion_mask(meta)
+        h, w = meta["left_valid"].shape
+        left_mask = (~meta["left_valid"]).float().unsqueeze(0).cpu()   # (1, H, W)
+        right_mask = (~meta["right_valid"]).float().unsqueeze(0).cpu()  # (1, H, W)
+        # Merge per-eye gaps into one 2W-wide mask matching the stereo layout:
+        # left half = left eye, right half = right eye.
+        mask_out = torch.cat([left_mask, right_mask], dim=2).cpu()      # (1, H, 2W)
         invalid = ~torch.isfinite(depth)
         depth_preview = _processed_depth_preview(meta["final_depth"], invalid).cpu()
+        left_disparity = _img(_disparity_preview(meta["left_disp"].cpu()))
+        right_disparity = _img(_disparity_preview(meta["right_disp"].cpu()))
         return io.NodeOutput(
-            _img(stereo), mask_out, _img(depth_preview),
+            _img(stereo), mask_out, left_mask, right_mask, _img(depth_preview),
+            left_disparity, right_disparity,
             ui=ui.PreviewText(status + _status_extra(meta)),
         )
 

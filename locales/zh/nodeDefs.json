@@ -38,7 +38,7 @@
   },
   "ImageXR_DepthToStereo": {
     "display_name": "ImageXR 深度转立体",
-    "description": "从 ImageXR Mono To Depth 估计的度量深度图合成校正后的左右眼图像。修改 strength / mask 不会重新运行深度模型。stereo 输出连接 ImageXR VR Viewer（必需的输出节点）预览并进入头显 WebXR。传入 RGBA 图像保留透明度（透视模式下主体悬浮）；或传入主体掩码保留背景、让人物更立体。",
+    "description": "从 ImageXR Mono To Depth 估计的度量深度图合成校正后的左右眼图像。修改 strength / depth_processing / range_expand / gate_refine / adaptive_reach / depth_mapping / ipd_mm / auto_strength / view_mode / fill_mode / mask 均不会重新运行深度模型。stereo 输出连接 ImageXR VR Viewer（必需输出节点）预览并进入头显 WebXR。传入 RGBA 图像保留透明度（透视模式下主体悬浮）；或传入主体掩码保留背景、让人物更立体。",
     "inputs": {
       "image": {
         "name": "图像",
@@ -48,21 +48,17 @@
         "name": "深度",
         "tooltip": "来自 ImageXR Mono To Depth 的度量深度数据。"
       },
+      "depth_normal": {
+        "name": "法线",
+        "tooltip": "来自 ImageXR Mono To Depth 的逐像素单位法线（MoGe 仅）。连入后在 warp 阶段增强轮廓边缘。"
+      },
       "strength": {
         "name": "强度",
         "tooltip": "最大视差，以图像较短边的比例表示。0.004 弱 / 0.006 中 / 0.009 强（默认 0.009）。"
       },
-      "mask": {
-        "name": "掩码",
-        "tooltip": "主体区域掩码（白色 = 主体）。提供后收敛平面估计只在主体区域内进行，让人物更立体；输出保持 RGB，背景保留。需要透明背景时直接传入 RGBA 图像。"
-      },
-      "depth_normal": {
-        "name": "法线",
-        "tooltip": "来自 ImageXR Mono To Depth 的逐像素单位法线（MoGe 仅）。连入后会在 warp 阶段增强轮廓边缘。"
-      },
       "depth_processing": {
         "name": "深度处理",
-        "tooltip": "开关 bilateral + 边缘自适应平滑的预处理链。默认 on（percentile + normal 融合）。"
+        "tooltip": "开关 bilateral + 边缘自适应模糊的预处理链。默认 on（normal 融合）。"
       },
       "range_expand": {
         "name": "范围扩展",
@@ -79,6 +75,26 @@
       "depth_mapping": {
         "name": "深度映射",
         "tooltip": "选择 processed 深度的方向映射：raw（默认，纯 -z）、log（旧 -log z 压缩）、sqrt（柔和次线性压缩）或 normalized（-z/max z 线性缩放）。几何 warp 始终按严格 1/z 规则使用 clamp 后的原始度量深度。"
+      },
+      "ipd_mm": {
+        "name": "瞳距 mm",
+        "tooltip": "有效眼位距，单位 mm（默认 63.0）。当深度估计器报告焦距时，严格 warp 按 f_px × (ipd_mm/1000) 缩放视差。"
+      },
+      "auto_strength": {
+        "name": "自动强度",
+        "tooltip": "默认 on：有焦距时严格 warp 按物理标度直接驱动（强度滑杆被绕过）。关闭时仅使用手动强度（忽略焦距与瞳距）。无焦距时始终回退到手动强度。"
+      },
+      "mask": {
+        "name": "掩码",
+        "tooltip": "主体区域掩码（白色 = 主体）。提供后收敛平面估计只在主体区域内进行，让人物更立体；输出保持 RGB，背景保留。需要透明背景时直接传入 RGBA 图像。"
+      },
+      "view_mode": {
+        "name": "视角档位",
+        "tooltip": "可选 7 档视角预设（中间为默认平视）。负档（-30/-20/-10）= 俯视相机，叠加轻量度数缩放的向下竖直偏移；正档（10/20/30）= 仰视相机，叠加轻量向上偏移。flat 保持严格 1/z warp 不变。"
+      },
+      "fill_mode": {
+        "name": "填充模式",
+        "tooltip": "auto（默认）：warp 算法用反射带填充暴露硬边像素；edit：算法跳过填充，stereo 保留纯绿留白，disocclusion_mask / left_mask / right_mask 标注出编辑模型需要 inpaint 的像素。"
       }
     },
     "outputs": {
@@ -86,13 +102,29 @@
         "name": "立体图",
         "tooltip": "左右并排的立体图。连接 ImageXR VR Viewer。"
       },
-      "2": {
-        "name": "最终深度预览",
-        "tooltip": "warp 实际使用的最终处理后深度的彩色预览：热色 = 近，冷色 = 远，黑色 = 无效。"
-      },
       "1": {
         "name": "遮挡掩码",
-        "tooltip": "剪影背后两个眼睛都找不到有效来源的区域：1.0 = 无效（例如填充背景参考）。"
+        "tooltip": "2W 宽的遮挡掩码（与立体图对齐）：1.0 = 该眼在该像素无有效来源（左半 = 左眼，右半 = 右眼；背景填充参考）。"
+      },
+      "2": {
+        "name": "左眼遮挡掩码",
+        "tooltip": "逐眼遮挡掩码：1.0 = 左眼在该像素无有效来源（exposed band / gap 待填充）；0.0 = 左眼有 crossing。"
+      },
+      "3": {
+        "name": "右眼遮挡掩码",
+        "tooltip": "逐眼遮挡掩码：1.0 = 右眼在该像素无有效来源（exposed band / gap 待填充）；0.0 = 右眼有 crossing。"
+      },
+      "4": {
+        "name": "最终深度预览",
+        "tooltip": "warp 实际使用的最终处理后深度的彩色预览（post processing + smoothing）：热色 = 近，冷色 = 远，黑色 = 无效。"
+      },
+      "5": {
+        "name": "左眼视差图",
+        "tooltip": "左眼有效 rectilinear warp 位移的彩色视差图（hot = 强拉伸，cool = 平）。"
+      },
+      "6": {
+        "name": "右眼视差图",
+        "tooltip": "右眼有效 rectilinear warp 位移的彩色视差图（hot = 强拉伸，cool = 平）。"
       }
     },
     "mainNodeSpecific": {}

@@ -33,6 +33,9 @@ DEPTH_EXPAND_FAR = 0.8
 # 过低会钉住剪影、损失主体轮廓立体感；过高会放宽背景渗入。隐藏常量。
 EDGE_SUPPRESS_MAX = 0.7
 
+# 深度硬边上的映射正向跳变是遮挡显露区；边缘带达到该强度才允许判定为空缺。
+DISOCCLUSION_EDGE_MIN = 0.2
+
 # 左右眼选中深度差超过该值（归一化单位）计为不一致。隐藏常量。
 CONSISTENCY_BAD_THRESHOLD = 0.3
 
@@ -50,6 +53,25 @@ NORMAL_RELIEF_SIGN = 1.0
 # 深度高通起伏注入幅度（主体带单位）：叠加到全局连续基底上，恢复部件级立体。
 # 仅主体 mask 存在时生效，羽化 mask 保证边界连续。隐藏常量。
 DEPTH_RELIEF_GAIN = 0.6
+
+# 视角档位注入的竖直视差系数：view_mode 的角度档位按该系数叠加轻量竖直偏移，
+# 让平视以外的拍摄方式获得少量竖向分离感，不引入真实相机标定。
+VIEW_MODE_GAIN = 0.25
+
+# 7档视角：角度档位（角度 /30 归一化系数），flat（默认平视）为中心档。
+VIEW_MODE_DEGREES = (-30.0, -20.0, -10.0, 0.0, 10.0, 20.0, 30.0)
+
+
+def _view_mode_degrees(view_mode):
+    """Normalize view_mode to a degree value (0.0 = flat/level)."""
+    if view_mode == "flat" or view_mode is None:
+        return 0.0
+    deg = float(view_mode)
+    if deg not in VIEW_MODE_DEGREES:
+        raise ValueError(
+            f"view_mode must be flat or one of {sorted(VIEW_MODE_DEGREES)}, got {view_mode!r}"
+        )
+    return deg
 
 
 
@@ -270,29 +292,66 @@ def _edge_fade(w: int, device) -> torch.Tensor:
     return _smoothstep(torch.minimum(x, 1.0 - x), 0.0, 0.012)
 
 
-def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, t: torch.Tensor,
-              reach: int, w: int, u: torch.Tensor) -> torch.Tensor:
-    """Occlusion-aware crossing scan for one block of rows; returns the float
-    source-x column index per (block-row, column)."""
+def _scan_eye(off_src: torch.Tensor, d_src: torch.Tensor, edge_src: torch.Tensor,
+              t: torch.Tensor, reach: int, w: int, u: torch.Tensor,
+              fill_gaps: bool = True,
+              ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Occlusion-aware crossing scan with per-eye disocclusion background fill.
+
+    A positive jump across a hard depth edge is a gap in the forward warp, not
+    a visible surface. Exclude those artificial crossings and reflect a strip
+    from the farther side into the gap. Valid remains False there so the output
+    masks still describe the filled disocclusion, not the reflected source.
+
+    When `fill_gaps` is False (edit-model mode) the reflected-strip fill is
+    skipped; the rendered images keep unreliable pixels empty (black), with
+    valid=False keeping the masks flagging what the edit model must inpaint.
+    """
     t_view = t.view(1, 1, -1)
     e = t_view + off_src
     e0, e1 = e[..., :-1], e[..., 1:]
-    den = (e1 - e0)
+    den = e1 - e0
     cross = (e0 * e1 <= 0.0) & (den.abs() > 1e-5)            # (hb, W, T-1)
     f = (-e0 / den).clamp(0.0, 1.0)
     t_idx = torch.arange(2 * reach, device=off_src.device, dtype=torch.float32)
     root_t = (t_idx.view(1, 1, -1) + f) - reach               # (hb, W, T-1)
-    d_root = d_src[..., :-1] + f * (d_src[..., 1:] - d_src[..., :-1])
-    score = torch.where(cross, d_root, torch.full_like(d_root, -1e9))
+    d0, d1 = d_src[..., :-1], d_src[..., 1:]
+    d_root = d0 + f * (d1 - d0)
+    edge_pair = torch.maximum(edge_src[..., :-1], edge_src[..., 1:])
+    gap = (cross & (e0 < 0.0) & (e1 > 0.0) & (den > 1.0)
+           & (edge_pair > DISOCCLUSION_EDGE_MIN))
+
+    score = torch.where(cross & ~gap, d_root, torch.full_like(d_root, -1e9))
     best = score.argmax(-1)                                   # (hb, W)
     best_t = torch.gather(root_t, 2, best.unsqueeze(-1)).squeeze(-1)
     has = score.max(-1).values > -1e8
     picked_d = torch.gather(d_root, 2, best.unsqueeze(-1)).squeeze(-1)
-    # When no crossing is found (has=False), the scan has no valid shift, so
-    # keep best_t = 0 to show the original image itself. Keeping the raw argmax
-    # estimate would produce out-of-range gx that grid_sample's border padding
-    # tries to fill with edge color — destroying the original hard boundary.
-    return u.view(1, -1).float() + best_t, has, picked_d
+    picked_d = torch.where(has, picked_d, torch.zeros_like(picked_d))
+    best_t = torch.where(has, best_t, torch.zeros_like(best_t))
+    x_final = u.view(1, -1).float() + best_t
+
+    if fill_gaps:
+        # A gap has no valid source. Reflect the adjacent far-background strip:
+        # left gaps extend left from the far endpoint, right gaps extend right.
+        gap_score = torch.where(gap, d_root, torch.full_like(d_root, -1e9))
+        gap_best = gap_score.argmax(-1)
+        has_gap = gap_score.max(-1).values > -1e8
+        gi = gap_best.unsqueeze(-1)
+        gap_e0 = torch.gather(e0, 2, gi).squeeze(-1)
+        gap_e1 = torch.gather(e1, 2, gi).squeeze(-1)
+        gap_d0 = torch.gather(d0, 2, gi).squeeze(-1)
+        gap_d1 = torch.gather(d1, 2, gi).squeeze(-1)
+        left_x = u.view(1, -1).float() + gap_best.float() - reach
+        fill_left = left_x + gap_e0
+        fill_right = left_x + 1.0 + gap_e1
+        fill_x = torch.where(gap_d0 < gap_d1, fill_left, fill_right)
+        x_final = torch.where(has, x_final,
+                              torch.where(has_gap, fill_x, u.view(1, -1).float()))
+    else:
+        # Edit-model mode: no reflected fill; identity fallback is kept and the
+        # valid/masks describe what the edit model must inpaint.
+        x_final = torch.where(has, x_final, u.view(1, -1).float())
+    return x_final, has, picked_d
 
 
 def _edge_suppress(d: torch.Tensor, width: int = 13) -> torch.Tensor:
@@ -329,7 +388,9 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
                adaptive_reach: bool = False,
                focal_px: float | None = None,
                ipd_mm: float = 63.0,
-               auto_strength: bool = True) -> tuple[torch.Tensor, torch.Tensor, dict]:
+               auto_strength: bool = True,
+               view_mode: str = "flat",
+               fill_gaps: bool = True) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Occlusion-aware inverse gather for both eyes, sharing the row-wise gathers.
 
     For each output column u, solve  e(t) = t + K*(z(u+t) - conv_z) = 0  over the
@@ -344,14 +405,18 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
     dimension so landscape images do not get disproportionately larger
     physical shifts.
 
-    edge_map (a 0..1 ramp, high along hard depth boundaries) is only an
-    auxiliary stabiliser: it shrinks the shift near silhouettes so the crossing
-    scan has less work to do.
+    edge_map (a 0..1 ramp, high along hard depth boundaries) stabilises the
+    shift near silhouettes and identifies hard-edge forward-warp gaps that
+    need per-eye background fill.
 
     Returns (left, right, masks) with masks = {"left_valid", "left_depth",
-    "right_valid", "right_depth"} — valid is True where a crossing was found,
-    depth is the picked source depth (nearer = 1). Pixels with no crossing are
-    the exposure band exposed behind the silhouette.
+    "right_valid", "right_depth", "left_disp", "right_disp"} — valid is True
+    where a crossing was found, depth is the picked source depth (nearer = 1),
+    and the per-eye disp maps carry the absolute rectilinear displacement
+    (px) that the warp applied per output column per eye. Hard-edge
+    forward-warp gaps are marked invalid and filled independently in each eye
+    by reflecting the adjacent farther-background strip; they remain false in
+    the valid masks.
 
     When auto_strength is on (default) and focal_px is known (Depth Pro 2 /
     MoGe), the strict shift scale is the physical rectilinear scale f_px *
@@ -359,7 +424,19 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
     auto_strength off, the flat stylized 0.5*strength*span scale is used and
     the focal / ipd_mm are ignored. Without a focal (DA3 / PXDepth), the flat
     stylized scale is kept.
+
+    view_mode is a light vertical-parallax overlay for pitched framings:
+    "flat" (default) keeps the strict rectilinear warp unchanged; angle
+    levels (e.g. "-30"/"-20"/"-10"/"10"/"20"/"30") overlay a small degree-scaled
+    vertical shift (negative degrees = camera looking down, positive = up)
+    along the depth gradient, each by a small fraction of the horizontal shift.
+
+    fill_gaps: when False (edit-model mode) the reflected-strip gap fill is
+    skipped and the rendered outputs stay empty (black) in the unreliable
+    pixels, flagged by the per-eye masks. Default True keeps the rendered
+    content filled either by strict crossing or reflected gap fill.
     """
+    view_deg = _view_mode_degrees(view_mode)
     h, w = d.shape
     device = d.device
     if chunk_rows is None:
@@ -385,6 +462,7 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
     u = torch.arange(w, device=device)
     a_flat = a.reshape(-1)
     d_flat = d.reshape(-1)
+    edge_flat = edge_map.reshape(-1)
 
     x_final_l = torch.empty(h, w, device=device)
     x_final_r = torch.empty(h, w, device=device)
@@ -423,22 +501,47 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
             gi = rows[s0:s1].view(shb, 1, 1) * w + xs.view(1, w, T)  # (shb, W, T)
             off_src = a_flat[gi]                                  # (shb, W, T)
             d_src = d_flat[gi]                                    # (shb, W, T)
+            edge_src = edge_flat[gi]                              # (shb, W, T)
 
-            x_final_l[s0:s1], valid_l[s0:s1], depth_l[s0:s1] = _scan_eye(off_src, d_src, t, reach, w, u)
-            x_final_r[s0:s1], valid_r[s0:s1], depth_r[s0:s1] = _scan_eye(-off_src, d_src, t, reach, w, u)
+            x_final_l[s0:s1], valid_l[s0:s1], depth_l[s0:s1] = _scan_eye(
+                off_src, d_src, edge_src, t, reach, w, u, fill_gaps=fill_gaps)
+            x_final_r[s0:s1], valid_r[s0:s1], depth_r[s0:s1] = _scan_eye(
+                -off_src, d_src, edge_src, t, reach, w, u, fill_gaps=fill_gaps)
 
     gy = (torch.arange(h, device=device, dtype=torch.float32).view(-1, 1).expand(h, w)
           * 2.0 / max(h - 1, 1)) - 1.0
+    if view_deg != 0.0:
+        # Light vertical parallax overlay: shift the sampling plane by a small
+        # depth-dependent amount (negative angle = camera looking down -> +y,
+        # positive angle = camera tilted up -> -y) so pitched framings get a
+        # hint of vertical parallax without a physical camera pose.
+        v_sign = 1.0 if view_deg < 0.0 else -1.0
+        gy = gy + (2.0 * (v_sign * VIEW_MODE_GAIN
+                          * (abs(view_deg) / 30.0) * a) / max(h - 1, 1))
 
     outs = []
-    for x_final in (x_final_l, x_final_r):
+    for x_final, valid in ((x_final_l, valid_l), (x_final_r, valid_r)):
         gx = (x_final * 2.0 / max(w - 1, 1)) - 1.0
         grid = torch.stack([gx, gy], -1).unsqueeze(0)        # (1, H, W, 2)
         out = F.grid_sample(image.unsqueeze(0).float(), grid, mode="bilinear",
                             padding_mode="border", align_corners=True)[0]
+        if not fill_gaps:
+            # Edit mode: no reflected fill and no identity content either —
+            # mark unreliable pixels with a green fill for the edit model
+            # to repair, flagged by the per-eye masks.
+            missing = (~valid).unsqueeze(0)                  # (1, H, W)
+            green = torch.zeros_like(out)
+            green[1] = 1.0                                   # green channel
+            out = torch.where(missing, green, out)
         outs.append(out.clamp_(0.0, 1.0))
+    # Per-eye effective rectilinear displacement (px) actually applied per output
+    # column — hot = strong pop/pull, cool = flat.
+    u_view = u.view(1, w).float()
+    left_disp = (x_final_l - u_view).abs()
+    right_disp = (x_final_r - u_view).abs()
     masks = {"left_valid": valid_l, "left_depth": depth_l,
-             "right_valid": valid_r, "right_depth": depth_r}
+             "right_valid": valid_r, "right_depth": depth_r,
+             "left_disp": left_disp, "right_disp": right_disp}
     return outs[0], outs[1], masks
 
 
@@ -483,6 +586,8 @@ def synthesize_stereo(
     focal_px: float | None = None,
     ipd_mm: float = 63.0,
     auto_strength: bool = True,
+    view_mode: str = "flat",
+    fill_gaps: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Warp one view into rectified left/right images from metric depth.
 
@@ -545,9 +650,17 @@ def synthesize_stereo(
             the strength knob; when False, only the flat stylized strength is
             used and the focal / ipd_mm are ignored. Without a focal, flat
             stylized behavior applies either way.
+        view_mode: optional "flat" (default) / angle levels ("-30"/"-20"/"-10"/
+            "10"/"20"/"30") preset. Angle levels add a light depth-dependent
+            vertical parallax offset (a hint of pitch) on top of the strict
+            rectilinear warp.
+        fill_gaps: when False (edit-model mode), the reflected-strip gap fill is
+            skipped and the masks describe exactly which pixels the edit model
+            must inpaint.
 
     Returns (left, right, meta) where meta carries the convergence (the metric
-    screen-plane reference in meters), max_depth_m, per-eye valid masks and the
+    screen-plane reference in meters), max_depth_m, per-eye valid masks, the
+    per-eye effective displacement maps (left_disp/right_disp, px) and the
     left/right consistency stats.
     """
     if max_depth_m is None:
@@ -642,7 +755,9 @@ def synthesize_stereo(
     left, right, masks = _warp_eyes(image, d, z, convergence, strength, edgeW,
                                    edge_map=edge_map, adaptive_reach=adaptive_reach,
                                    focal_px=focal_px, ipd_mm=ipd_mm,
-                                   auto_strength=auto_strength)
+                                   auto_strength=auto_strength,
+                                   view_mode=view_mode,
+                                   fill_gaps=fill_gaps)
     # Left/right consistency: where both eyes found a crossing, compare the
     # two picked source depths. Pixels where only one eye found one are the
     # silhouette-sliver exposure band and are counted as gaps, not mismatch.
@@ -662,6 +777,8 @@ def synthesize_stereo(
         "left_depth": masks["left_depth"],
         "right_valid": masks["right_valid"],
         "right_depth": masks["right_depth"],
+        "left_disp": masks["left_disp"],
+        "right_disp": masks["right_disp"],
         "disocclusion": hole,
         "final_depth": d,
         "consistency": {

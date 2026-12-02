@@ -17,7 +17,7 @@
 本自定义节点提供三个节点：
 
 - **ImageXR Mono To Depth**：仅执行深度估计，输出 `depth`（H, W 度量深度 payload，inf 表示无效像素）、`depth_preview`（彩色预览图，热色 = 近）、`depth_normal`（MoGe 逐像素单位法线，其他后端忽略）和 `normal_preview`（彩色法线预览，无法线时为黑）。只有这一步会调用深度模型。
-- **ImageXR Depth To Stereo**：仅执行视差合成，输出 `stereo`（以及可选的 `disocclusion_mask` 输出 — 剪影背后两个眼睛都找不到有效来源的区域 — 和 `depth_preview` 输出 — warp 实际使用的最终处理后的深度预览，热色 = 近，冷色 = 远，黑色 = 无效）。修改 strength / depth_processing / range_expand / gate_refine / adaptive_reach / mask 时仅重跑此节点，不会再触发深度模型。
+- **ImageXR Depth To Stereo**：仅执行视差合成，输出 `stereo`（以及可选的 `disocclusion_mask` 输出 — 2W 并排输出的 mask，1.0 = 该眼在该像素无有效来源，左半 = 左眼、右半 = 右眼 —、`left_mask` / `right_mask` 输出 — 逐眼 (H, W) mask，1.0 = 该眼在该像素无有效来源、0.0 = 该眼有 crossing — 和 `depth_preview` 输出 — warp 实际使用的最终处理后的深度预览，热色 = 近，冷色 = 远，黑色 = 无效）。`disocclusion_mask` 将 `left_mask` 与 `right_mask` 拼接成 stereo 网格。修改 strength / depth_processing / range_expand / gate_refine / adaptive_reach / mask 时仅重跑此节点，不会再触发深度模型。另输出 `left_disparity` / `right_disparity` 两张 jet 视差图（每只眼睛有效 rectilinear warp 位移；hot = 强拉伸，cool = 平视）。
 - **MoGe 法线图**：MoGe-3 也返回逐像素单元法线（H, W, 3),现已用于拧紧扭转边界，并通过 DepthResult.normal 暴露（其他后端忽略）。
 - **ImageXR VR Viewer**：必需的输出节点。预览并排立体图，将左右眼图像保存至 `output/imagexr/latest/`，并提供「Web XR」按钮。
 
@@ -35,6 +35,8 @@
 - **strength**（默认 0.009）：前景弹出幅度，取值约为 0.004（弱）/ 0.006（中）/ 0.009（强），以图像较短边的比例表示。
 - **ipd_mm**（默认 63.0）：有效瞳距（毫米）。当深度估计器（Depth Pro 2 / MoGe）输出焦距时，strict warp 的严格几何位移按物理标度 `f_px * (ipd_mm / 1000)`（像素 / (1/米)）缩放视差；无焦距的后端（DA3 / PXDepth）保持原风格化标度。
 - **auto_strength**（默认 on）：在有焦距时，strict warp 按物理标度 `f_px * (ipd_mm/1000)` 自动估算强度（忽略 strength 滑杆）；关闭时则只使用手动 strength（忽略焦距与瞳距）。无焦距时始终回退到手动 strength。
+- **view_mode**（默认 `flat`，平视）：Depth To Stereo 的可选 7 档视角档位（中间默认平视）。负档（`-30`/`-20`/`-10`）模拟俯视相机，在严格 warp 之上叠加轻量度数缩放的深度依赖向下竖直偏移；正档（`10`/`20`/`30`）模拟仰视相机，叠加轻量向上竖直偏移。均不推断真实相机姿态。
+- **fill_mode**（默认 `auto`）：Depth To Stereo 的可选模式。`auto`（默认）：warp 算法用反射带填充显露 gap 像素；`edit`：算法跳过填充，`disocclusion_mask` / `left_mask` / `right_mask` 输出会标注出需要编辑模型 inpaint 的像素，stereo 图在这些像素上渲染纯绿色（无算法填充），由这些 mask 标注，编辑模型负责补全。
 - **range_expand**（默认 `off`）：控制 range-expansion + center-bias + push-back 准备环节（让主体弹出并把远处压回去）。默认关闭，直接用原始 clamp 深度参与 warp；打开时才走 center-bias 链。
 - **pixels_mp**（默认 2.0，0 表示不缩放）：深度估计阶段的工作分辨率预算，单位为百万像素。图片缩放至该预算后用于测深度，立体渲染仍使用原始尺寸。
 - **depth_processing**（默认 on）：开关 RGB-guided bilateral + edge-adaptive-blur 预处理链（默认开启，保留 raw 钳深 + 可选 normal 融合）。

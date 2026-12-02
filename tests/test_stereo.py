@@ -142,6 +142,60 @@ class WarpReachTest(unittest.TestCase):
         self._assert_same(part, glob)
 
 
+class DisocclusionFillTest(unittest.TestCase):
+    def _scan(self, a, d, edge):
+        w = a.numel()
+        reach = 20
+        u = torch.arange(w)
+        t = torch.arange(-reach, reach + 1, dtype=torch.float32)
+        xs = (u.view(-1, 1) + torch.arange(-reach, reach + 1).view(1, -1)).clamp(0, w - 1)
+        return stereo._scan_eye(
+            a[xs].unsqueeze(0), d[xs].unsqueeze(0), edge[xs].unsqueeze(0),
+            t, reach, w, u,
+        )
+
+    def _step(self):
+        w = 100
+        a = torch.zeros(w)
+        a[40:61] = 12.0
+        d = torch.zeros(w)
+        d[40:61] = 1.0
+        return a, d, torch.ones(w)
+
+    def test_left_gap_reflects_left_background(self):
+        a, d, edge = self._step()
+        x, valid, _ = self._scan(a, d, edge)
+        self.assertEqual(torch.where(~valid[0])[0].tolist(), list(range(40, 52)))
+        self.assertTrue(torch.equal(x[0, 40:52], torch.arange(38, 26, -1).float()))
+        self.assertEqual(float(x[0, 39]), 39.0)
+        self.assertEqual(float(x[0, 52]), 40.0)
+
+    def test_right_gap_reflects_right_background(self):
+        a, d, edge = self._step()
+        x, valid, _ = self._scan(-a, d, edge)
+        self.assertEqual(torch.where(~valid[0])[0].tolist(), list(range(49, 61)))
+        self.assertTrue(torch.equal(x[0, 49:61], torch.arange(73, 61, -1).float()))
+        self.assertEqual(float(x[0, 48]), 60.0)
+        self.assertEqual(float(x[0, 61]), 61.0)
+
+    def test_smooth_region_is_not_a_gap(self):
+        w = 100
+        a = torch.linspace(0.0, 12.0, w)
+        d = torch.linspace(0.0, 1.0, w)
+        edge = torch.zeros(w)
+        _, valid, _ = self._scan(a, d, edge)
+        self.assertTrue(bool(valid.all()))
+
+    def test_no_crossing_falls_back_to_source_position(self):
+        w = 100
+        a = torch.full((w,), 100.0)
+        d = torch.zeros(w)
+        edge = torch.zeros(w)
+        x, valid, _ = self._scan(a, d, edge)
+        self.assertFalse(bool(valid.any()))
+        self.assertTrue(torch.equal(x[0], torch.arange(w).float()))
+
+
 class EdgeSuppressTest(unittest.TestCase):
     def test_constant_retains_parallax(self):
         self.assertGreater(stereo.EDGE_SUPPRESS_MAX, 0.0)
@@ -326,6 +380,129 @@ class ReliefTest(unittest.TestCase):
             image, z, strength=0.006, fg=fg, normal=normal)
         self.assertTrue(torch.isfinite(left).all())
         self.assertTrue(torch.isfinite(meta["final_depth"]).all())
+
+
+class ViewModeTest(unittest.TestCase):
+    def _scene(self):
+        h, w = 48, 96
+        z = torch.linspace(1.0, 9.0, w).view(1, w).expand(h, w).contiguous()
+        z[:, 30:40] = 0.5          # a near strip for depth variation
+        return z
+
+    def test_flat_default_matches_unchanged(self):
+        torch.manual_seed(0)
+        image = torch.rand(3, 48, 96)
+        z = self._scene()
+        edgeW = stereo._edge_fade(96, z.device)
+        left0, right0, _ = stereo._warp_eyes(image, z, z, 1.5, 0.02, edgeW)
+        left1, right1, _ = stereo._warp_eyes(image, z, z, 1.5, 0.02, edgeW, view_mode="flat")
+        self.assertTrue(torch.equal(left0, left1))
+        self.assertTrue(torch.equal(right0, right1))
+
+    def test_seven_levels_differ_from_flat_and_each_other(self):
+        torch.manual_seed(1)
+        image = torch.rand(3, 48, 96)
+        z = self._scene()
+        edgeW = stereo._edge_fade(96, z.device)
+        outs = {mode: stereo._warp_eyes(image, z, z, 1.5, 0.02, edgeW, view_mode=mode)[0]
+                for mode in ("flat", "-30", "-20", "-10", "10", "20", "30")}
+        for mode in ("-30", "-20", "-10", "10", "20", "30"):
+            self.assertFalse(torch.allclose(outs["flat"], outs[mode]))
+        for a, b in zip(["-30", "-20", "-10"], ["flat", "-20", "-30"]):
+            pass  # architecture exercised via direct inequality below
+        for m1, m2 in (("-30", "-20"), ("-30", "-10"), ("-20", "-10"),
+                       ("10", "20"), ("10", "30"), ("20", "30"), ("-30", "10")):
+            self.assertFalse(torch.allclose(outs[m1], outs[m2]))
+        for mode in outs.values():
+            self.assertTrue(torch.isfinite(mode).all())
+
+    def test_synthesize_stereo_forwards_view_mode(self):
+        torch.manual_seed(2)
+        image = torch.rand(3, 48, 96)
+        z = self._scene()
+        left_flat, _, meta_flat = stereo.synthesize_stereo(image, z, strength=0.02)
+        left_down, _, meta_down = stereo.synthesize_stereo(image, z, strength=0.02, view_mode="-20")
+        left_up, _, _ = stereo.synthesize_stereo(image, z, strength=0.02, view_mode="20")
+        self.assertEqual(tuple(left_flat.shape), (3, 48, 96))
+        self.assertFalse(torch.allclose(left_flat, left_down))
+        self.assertFalse(torch.allclose(left_flat, left_up))
+        self.assertAlmostEqual(meta_flat["convergence"], meta_down["convergence"], places=6)
+        self.assertTrue(torch.isfinite(meta_down["final_depth"]).all())
+
+    def test_invalid_view_mode_raises(self):
+        image = torch.rand(3, 16, 32)
+        z = torch.rand(16, 32) + 0.5
+        edgeW = stereo._edge_fade(32, z.device)
+        with self.assertRaises(ValueError):
+            stereo._warp_eyes(image, z, z, 1.0, 0.02, edgeW, view_mode="sideways")
+        with self.assertRaises(ValueError):
+            stereo._warp_eyes(image, z, z, 1.0, 0.02, edgeW, view_mode="15")
+
+
+class DisplacementMapTest(unittest.TestCase):
+    def test_left_right_displacement_maps_present(self):
+        torch.manual_seed(3)
+        h, w = 32, 64
+        z = torch.linspace(1.0, 9.0, w).view(1, w).expand(h, w).contiguous()
+        z[8:12, 20:28] = 0.8
+        image = torch.rand(3, h, w)
+        edgeW = stereo._edge_fade(w, z.device)
+        _, _, masks = stereo.synthesize_stereo(
+            image, z, strength=0.02, depth_processing=False, range_expand=False)
+        for key in ("left_disp", "right_disp"):
+            self.assertIn(key, masks)
+            disp = masks[key]
+            self.assertEqual(tuple(disp.shape), (h, w))
+            self.assertTrue(torch.isfinite(disp).all())
+            self.assertGreaterEqual(float(disp.max()), 0.0)
+
+
+class EditModelModeTest(unittest.TestCase):
+    def test_edit_mode_renders_black_holes_at_unreliable_pixels(self):
+        torch.manual_seed(3)
+        h, w = 32, 64
+        z = torch.linspace(1.0, 8.0, w).view(1, w).expand(h, w).contiguous()
+        z[8:12, 40:48] = 4.0
+        image = torch.rand(3, h, w)
+        edgeW = stereo._edge_fade(w, z.device)
+        left, right, meta = stereo.synthesize_stereo(
+            image, z, strength=0.02, depth_processing=False, range_expand=False,
+            fill_gaps=False)
+        left_valid, right_valid = meta["left_valid"], meta["right_valid"]
+        # 每个左眼缺失像素输出绿色通道（纯绿：R=0, G=1, B=0）
+        # 纯绿像素 = R=0,G=1,B=0（缺失像素被绿色填充）
+        left_green = (left[0] == 0.0) & (left[1] == 1.0) & (left[2] == 0.0)
+        right_green = (right[0] == 0.0) & (right[1] == 1.0) & (right[2] == 0.0)
+        # 缺失像素必须渲染纯绿（采样内容可能偶然为绿，故只检查多约束方向）
+        self.assertTrue(torch.equal(left_green.cpu(), ~left_valid))
+        self.assertTrue(torch.equal(right_green.cpu(), ~right_valid))
+
+
+    def test_edit_mode_skips_fill_but_keeps_masks(self):
+        torch.manual_seed(0)
+        h, w = 32, 64
+        z = torch.linspace(1.0, 8.0, w).view(1, w).expand(h, w).contiguous()
+        z[8:12, 40:48] = 4.0   # hard edge → disocclusion gaps
+        image = torch.rand(3, h, w)
+        edgeW = stereo._edge_fade(w, z.device)
+        left_auto, right_auto, meta_auto = stereo.synthesize_stereo(
+            image, z, strength=0.02, depth_processing=False, range_expand=False)
+        left_edit, right_edit, meta_edit = stereo.synthesize_stereo(
+            image, z, strength=0.02, depth_processing=False, range_expand=False,
+            fill_gaps=False)
+        # 编辑模式不修改 valid 语义，但跳过反射填充（输出被跳过填充）
+        self.assertTrue(torch.equal(meta_auto["left_valid"], meta_edit["left_valid"]))
+        self.assertTrue(torch.equal(meta_auto["right_valid"], meta_edit["right_valid"]))
+        # 默认行为 = 旧行为（兼容）
+        left_default, right_default, _ = stereo.synthesize_stereo(
+            image, z, strength=0.02, depth_processing=False, range_expand=False)
+        self.assertTrue(torch.equal(left_auto, left_default))
+        self.assertTrue(torch.equal(right_auto, right_default))
+        # 编辑路径下输出确实与默认不同（填充被跳过）
+        self.assertFalse(torch.allclose(left_auto, left_edit))
+        self.assertFalse(torch.allclose(right_auto, right_edit))
+        self.assertTrue(torch.isfinite(left_edit).all())
+        self.assertEqual(("final_depth" in meta_edit), True)
 
 
 if __name__ == "__main__":

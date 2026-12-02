@@ -33,7 +33,7 @@
 
 - **model**：深度模型权重。节点仅列出 `models/depth/` 目录中实际存在的文件；不提供默认选项。
 - **strength**（默认 0.009）：前景弹出幅度，取值约为 0.004（弱）/ 0.006（中）/ 0.009（强），以图像较短边的比例表示。
-- **ipd_mm**（默认 63.0）：有效瞳距（毫米）。当深度估计器（Depth Pro 2 / MoGe）输出焦距时，strict warp 的严格几何位移按物理标度 `f_px * (ipd_mm / 1000)`（像素 / (1/米)）缩放视差；无焦距的后端（DA3 / PXDepth）保持原风格化标度。
+- **ipd_mm**（默认 40.0）：有效瞳距（毫米）。当深度估计器（Depth Pro 2 / MoGe）输出焦距时，strict warp 的严格几何位移按物理标度 `f_px * (ipd_mm / 1000)`（像素 / (1/米)）缩放视差；无焦距的后端（DA3 / PXDepth）保持原风格化标度。
 - **auto_strength**（默认 on）：在有焦距时，strict warp 按物理标度 `f_px * (ipd_mm/1000)` 自动估算强度（忽略 strength 滑杆）；关闭时则只使用手动 strength（忽略焦距与瞳距）。无焦距时始终回退到手动 strength。
 - **view_mode**（默认 `flat`，平视）：Depth To Stereo 的可选 7 档视角档位（中间默认平视）。负档（`-30`/`-20`/`-10`）模拟俯视相机，在严格 warp 之上叠加轻量度数缩放的深度依赖向下竖直偏移；正档（`10`/`20`/`30`）模拟仰视相机，叠加轻量向上竖直偏移。均不推断真实相机姿态。
 - **fill_mode**（默认 `auto`）：Depth To Stereo 的可选模式。`auto`（默认）：warp 算法用反射带填充显露 gap 像素；`edit`：算法跳过填充，`disocclusion_mask` / `left_mask` / `right_mask` 输出会标注出需要编辑模型 inpaint 的像素，stereo 图在这些像素上渲染纯绿色（无算法填充），由这些 mask 标注，编辑模型负责补全。

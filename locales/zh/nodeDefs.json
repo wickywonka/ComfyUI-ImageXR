@@ -78,7 +78,7 @@
       },
       "ipd_mm": {
         "name": "瞳距 mm",
-        "tooltip": "有效眼位距，单位 mm（默认 63.0）。当深度估计器报告焦距时，严格 warp 按 f_px × (ipd_mm/1000) 缩放视差。"
+        "tooltip": "有效眼位距，单位 mm（默认 40.0）。当深度估计器报告焦距时，严格 warp 按 f_px × (ipd_mm/1000) 缩放视差。"
       },
       "auto_strength": {
         "name": "自动强度",

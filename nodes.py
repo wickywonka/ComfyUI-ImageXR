@@ -213,7 +213,7 @@ def _status_extra(meta):
 def _synthesize_stereo(image, depth, mask, strength, normal=None,
                      focal_px=None, depth_processing=True, range_expand=True,
                      gate_refine=False, adaptive_reach=False,
-                     depth_mapping="raw", ipd_mm=63.0, auto_strength=True,
+                     depth_mapping="raw", ipd_mm=40.0, auto_strength=True,
                      view_mode="flat", fill_gaps=True):
     """Synthesize the side-by-side stereo pair from a metric depth map.
 
@@ -454,9 +454,9 @@ class ImageXR_DepthToStereo(io.ComfyNode):
                             "uses the clamped metric depth via a strict 1/z shift.",
                 ),
                 io.Float.Input(
-                    "ipd_mm", default=63.0, min=40.0, max=90.0, step=1.0,
+                    "ipd_mm", default=40.0, min=20.0, max=70.0, step=1.0,
                     display_name="IPD mm",
-                    tooltip="Effective eye distance in mm (default 63 mm). When the depth estimator "
+                    tooltip="Effective eye distance in mm (default 40 mm). When the depth estimator "
                             "reports a focal length, the strict warp scales disparity as "
                             "f_px * (ipd_mm/1000) using this as the baseline.",
                 ),
@@ -538,14 +538,14 @@ class ImageXR_DepthToStereo(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, image, depth, depth_normal=None, mask=None, strength=0.009, depth_processing="on", range_expand="off", gate_refine="on", adaptive_reach="on", depth_mapping="raw", ipd_mm=63.0, auto_strength="on", view_mode="flat", fill_mode="auto"):
+    def fingerprint_inputs(cls, image, depth, depth_normal=None, mask=None, strength=0.009, depth_processing="on", range_expand="off", gate_refine="on", adaptive_reach="on", depth_mapping="raw", ipd_mm=40.0, auto_strength="on", view_mode="flat", fill_mode="auto"):
         # Connected inputs (image/depth/depth_normal/mask) are skipped by the
         # framework; only the widgets that change the render need to be
         # fingerprinted.
         return [strength, depth_processing, range_expand, gate_refine, adaptive_reach, depth_mapping, ipd_mm, auto_strength, view_mode, fill_mode]
 
     @classmethod
-    def execute(cls, image, depth, depth_normal=None, mask=None, strength=0.009, depth_processing="on", range_expand="off", gate_refine="on", adaptive_reach="on", depth_mapping="raw", ipd_mm=63.0, auto_strength="on", view_mode="flat", fill_mode="auto") -> io.NodeOutput:
+    def execute(cls, image, depth, depth_normal=None, mask=None, strength=0.009, depth_processing="on", range_expand="off", gate_refine="on", adaptive_reach="on", depth_mapping="raw", ipd_mm=40.0, auto_strength="on", view_mode="flat", fill_mode="auto") -> io.NodeOutput:
         depth_payload = depth
         focal_px = None
         if isinstance(depth_payload, dict) and "depth" in depth_payload:

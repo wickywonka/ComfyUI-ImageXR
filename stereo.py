@@ -387,7 +387,7 @@ def _warp_eyes(image: torch.Tensor, d: torch.Tensor, z: torch.Tensor,
                edge_map: torch.Tensor | None = None,
                adaptive_reach: bool = False,
                focal_px: float | None = None,
-               ipd_mm: float = 63.0,
+               ipd_mm: float = 40.0,
                auto_strength: bool = True,
                view_mode: str = "flat",
                fill_gaps: bool = True) -> tuple[torch.Tensor, torch.Tensor, dict]:
@@ -584,7 +584,7 @@ def synthesize_stereo(
     adaptive_reach: bool = False,
     depth_mapping: str = "raw",
     focal_px: float | None = None,
-    ipd_mm: float = 63.0,
+    ipd_mm: float = 40.0,
     auto_strength: bool = True,
     view_mode: str = "flat",
     fill_gaps: bool = True,
@@ -643,7 +643,7 @@ def synthesize_stereo(
             When provided, the strict shift is the physical f_px * (ipd_mm/1000)
             rectilinear scale, modulated by the strength knob (default 0.009 =
             neutral). Unspecified -> flat stylized 0.5*strength*span scale.
-        ipd_mm: effective interpupillary distance in mm (default 63 mm), used as
+        ipd_mm: effective interpupillary distance in mm (default 40 mm), used as
             the baseline in the physical scale when focal_px is known.
         auto_strength: when True (default) and focal_px is known, the strict
             warp uses the physical scale (ipd_mm baseline) directly and bypasses
